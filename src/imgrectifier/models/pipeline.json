@@ -1,0 +1,50 @@
+{
+  "output_size": 1280,
+  "max_fold_fraction": 0.012,
+  "focal_scale": 0.8,
+  "orientation_confidence": 0.5,
+  "orientation_flip_confidence": 0.7,
+  "fallback_ratio": 0.9,
+  "fallback_gate_margin": 0.08,
+  "crop_margin": 0.08,
+  "box_fit_margin": 0.12,
+  "box_fit_color": 5.0,
+  "crop_square_min_aspect": 1.9,
+  "elongated_scales": [
+    0.94,
+    1.08,
+    1.16
+  ],
+  "stage_a_ensemble_weight": 0.3,
+  "fallback_color_check": 20.0,
+  "trim_outside": 0.5,
+  "illumination_grid": 14,
+  "illumination_smoothness": 0.03,
+  "white_balance": true,
+  "ink_levels": true,
+  "text_deskew": true,
+  "text_straighten": "both",
+  "tta": true,
+  "models": {
+    "geometry": {
+      "localizer": "localizer.onnx",
+      "rectifier": "rectifier.onnx",
+      "fallback": "fallback.onnx",
+      "fallback_middle": "fallback_middle.onnx",
+      "elongated": "elongated.onnx",
+      "members": [
+        "rectifier_member0.onnx"
+      ]
+    },
+    "classifiers": {
+      "orientation": "orientation.onnx",
+      "global": "global.onnx"
+    },
+    "refiners": [
+      "refiner0.onnx",
+      "refiner1.onnx"
+    ]
+  },
+  "refine_iterations": 3,
+  "refine_margin": 0.12
+}

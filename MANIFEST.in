@@ -1,0 +1,11 @@
+include README.md
+include setup.py
+include src/imgrectifier/_native.c
+include src/imgrectifier/models/*.json
+exclude src/imgrectifier/models/*.onnx
+prune examples
+prune demo
+prune scripts
+prune tests
+prune .github
+global-exclude *.so *.pyc __pycache__

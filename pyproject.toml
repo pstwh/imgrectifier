@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imgrectifier"
+version = "0.0.1"
+description = "Flatten photos of documents: page detection, dewarping, text straightening and orientation on onnxruntime"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Paulo Alves" }]
+keywords = ["document", "dewarping", "unwarping", "rectification", "scanner", "onnx", "computer-vision"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: C",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Multimedia :: Graphics :: Capture :: Scanners",
+]
+dependencies = ["numpy>=1.24", "opencv-python-headless>=4.8"]
+
+[project.optional-dependencies]
+cpu = ["onnxruntime>=1.20"]
+gpu = ["onnxruntime-gpu[cuda,cudnn]>=1.20"]
+
+[project.urls]
+Homepage = "https://github.com/pstwh/imgrectifier"
+Demo = "https://pstwh.github.io/imgrectifier-web/"
+Issues = "https://github.com/pstwh/imgrectifier/issues"
+
+[project.scripts]
+imgrectifier = "imgrectifier.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pillow>=10", "build>=1.2", "twine>=5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+imgrectifier = ["models/*.json"]
+
+[tool.setuptools.exclude-package-data]
+imgrectifier = ["*.c", "models/*.onnx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 *-manylinux_i686"
+test-requires = ["onnxruntime"]
+test-command = "python -c \"import imgrectifier; print(imgrectifier.__version__)\""
+
+[tool.cibuildwheel.linux]
+test-command = "python -c \"import imgrectifier, imgrectifier._native; print(imgrectifier.__version__)\""
