@@ -4,9 +4,9 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
 import gradio as gr
 import numpy as np
+from PIL import Image, ImageDraw
 
 import imgrectifier
 
@@ -35,7 +35,7 @@ def page_outline(flow, width, height):
     bottom = field[-1, np.linspace(cols - 1, 0, OUTLINE_SAMPLES).astype(int)]
     left = field[np.linspace(rows - 1, 0, OUTLINE_SAMPLES).astype(int), 0]
     points = np.concatenate([top, right, bottom, left]) * np.array([width - 1, height - 1], np.float32)
-    return np.round(points).astype(np.int32)
+    return [tuple(p) for p in np.round(points).astype(int).tolist()]
 
 
 def mesh_lines(flow, width, height, rows, cols):
@@ -46,7 +46,7 @@ def mesh_lines(flow, width, height, rows, cols):
     along_y = np.linspace(0, field_h - 1, OUTLINE_SAMPLES).astype(int)
     lines = [field[row, along_x] for row in np.linspace(0, field_h - 1, rows).astype(int)[1:-1]]
     lines += [field[along_y, col] for col in np.linspace(0, field_w - 1, cols).astype(int)[1:-1]]
-    return [np.round(line * scale).astype(np.int32) for line in lines]
+    return [[tuple(p) for p in np.round(line * scale).astype(int).tolist()] for line in lines]
 
 
 def mesh_shape(flow):
@@ -58,13 +58,17 @@ def mesh_shape(flow):
 
 def draw_outline(photo, flow, mesh=True):
     height, width = photo.shape[:2]
-    canvas = photo.copy()
+    canvas = Image.fromarray(photo.copy())
+    draw = ImageDraw.Draw(canvas)
     thickness = max(2, round(max(height, width) / 400))
     if mesh:
         rows, cols = mesh_shape(flow)
-        cv2.polylines(canvas, mesh_lines(flow, width, height, rows, cols), False, (0, 200, 255), max(1, thickness // 2), cv2.LINE_AA)
-    cv2.polylines(canvas, [page_outline(flow, width, height)], True, (40, 220, 90), thickness, cv2.LINE_AA)
-    return canvas
+        line_w = max(1, thickness // 2)
+        for pts in mesh_lines(flow, width, height, rows, cols):
+            draw.line(pts, fill=(0, 200, 255), width=line_w, joint="curve")
+    outline = page_outline(flow, width, height)
+    draw.line(outline + [outline[0]], fill=(40, 220, 90), width=thickness, joint="curve")
+    return np.asarray(canvas, dtype=np.uint8)
 
 
 def rectify(image, text_straightening, orientation_fix, color_correction, refine, size, device, show_mesh=True):

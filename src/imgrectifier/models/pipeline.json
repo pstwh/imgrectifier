@@ -2,21 +2,13 @@
   "output_size": 1280,
   "max_fold_fraction": 0.012,
   "focal_scale": 0.8,
+  "stage1_zoom_max_span": 0.72,
+  "stage1_zoom_margin": 0.1,
   "orientation_confidence": 0.5,
   "orientation_flip_confidence": 0.7,
-  "fallback_ratio": 0.9,
-  "fallback_gate_margin": 0.08,
-  "crop_margin": 0.08,
-  "box_fit_margin": 0.12,
-  "box_fit_color": 5.0,
-  "crop_square_min_aspect": 1.9,
-  "elongated_scales": [
-    0.94,
-    1.08,
-    1.16
-  ],
-  "stage_a_ensemble_weight": 0.3,
-  "fallback_color_check": 20.0,
+  "orientation_fast_confidence": 0.985,
+  "orientation_preview_size": 640,
+  "flat_guard": true,
   "trim_outside": 0.5,
   "illumination_grid": 14,
   "illumination_smoothness": 0.03,
@@ -24,27 +16,41 @@
   "ink_levels": true,
   "text_deskew": true,
   "text_straighten": "both",
-  "tta": true,
+  "text_straighten_size": 640,
+  "refine_iterations": 3,
+  "refine_early_stop": 0.0022,
+  "refine_margin": 0.1,
+  "refine_view": 512,
+  "refine_photo": 960,
+  "physics_refine": true,
+  "physnet_view": 448,
+  "physnet_photo": 640,
+  "physnet_margin": 0.12,
+  "physnet_glyph_fuse": true,
+  "physnet_glyph_weight": 0.85,
+  "physics_solver": {
+    "grid": 29,
+    "iters": 3,
+    "w_anchor": 0.8,
+    "w_smooth": 8.0,
+    "w_boundary": 220.0,
+    "w_boundary_far": 6000.0,
+    "boundary_deadzone": 0.01,
+    "w_orient": 22.0,
+    "w_orient_v": 10.0,
+    "w_isometry": 15.0,
+    "max_boundary_snap": 0.16
+  },
   "models": {
     "geometry": {
-      "localizer": "localizer.onnx",
-      "rectifier": "rectifier.onnx",
-      "fallback": "fallback.onnx",
-      "fallback_middle": "fallback_middle.onnx",
-      "elongated": "elongated.onnx",
-      "members": [
-        "rectifier_member0.onnx"
-      ]
+      "stage1": "stage1.onnx",
+      "physnet": "physnet.onnx"
     },
     "classifiers": {
-      "orientation": "orientation.onnx",
-      "global": "global.onnx"
+      "orientation": "orientation.onnx"
     },
     "refiners": [
-      "refiner0.onnx",
-      "refiner1.onnx"
+      "refiner.onnx"
     ]
-  },
-  "refine_iterations": 3,
-  "refine_margin": 0.12
+  }
 }

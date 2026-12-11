@@ -1,7 +1,6 @@
-import cv2
 import numpy as np
 
-from .imaging import quantiles, resize_field, to_unit
+from .imaging import THREADS, _native, quantiles, resize_2d, resize_field, to_unit
 
 
 def polynomial_basis(height, width, degree):
@@ -83,6 +82,13 @@ def robust_grid_surface(values, weight, matrix, laplacian, smoothness, iteration
     return apply_grid(matrix, solution).astype(np.float32)
 
 
+def ellipse_kernel(side):
+    r = side // 2
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    denom = max(float(r), 1.0)
+    return (((yy / denom) ** 2 + (xx / denom) ** 2) <= 1.0 + 1e-6).astype(np.uint8)
+
+
 def ellipse_rectangles(kernel):
     center_y, center_x = kernel.shape[0] // 2, kernel.shape[1] // 2
     widths = {}
@@ -91,24 +97,51 @@ def ellipse_rectangles(kernel):
         if len(columns):
             half = int(columns.max() - center_x)
             widths[half] = max(widths.get(half, 0), abs(row - center_y))
-    return [np.ones((2 * max(h for w, h in widths.items() if w >= half) + 1, 2 * half + 1), np.uint8) for half in sorted(widths)]
+    return [(2 * max(h for w, h in widths.items() if w >= half) + 1, 2 * half + 1) for half in sorted(widths)]
+
+
+def _morph_rect_numpy(image, kh, kw, is_dilate):
+    op = np.maximum if is_dilate else np.minimum
+    h, w = image.shape[:2]
+    rx = kw // 2
+    ry = kh // 2
+    px = np.pad(image, ((0, 0), (rx, kw - 1 - rx), (0, 0)), mode="edge")
+    tmp = px[:, :w, :].copy()
+    for i in range(1, kw):
+        op(tmp, px[:, i:i + w, :], out=tmp)
+    py = np.pad(tmp, ((ry, kh - 1 - ry), (0, 0), (0, 0)), mode="edge")
+    out = py[:h, :, :].copy()
+    for i in range(1, kh):
+        op(out, py[i:i + h, :, :], out=out)
+    return out
+
+
+def morph_rect(image, kh, kw, is_dilate):
+    image = np.ascontiguousarray(image, dtype=np.float32)
+    if _native is not None:
+        out = np.empty_like(image)
+        _native.morph_rect_f32(image, out, int(kh), int(kw), int(is_dilate), THREADS)
+        return out
+    return _morph_rect_numpy(image, kh, kw, is_dilate)
 
 
 def close_ellipse(image, kernel):
     shapes = ellipse_rectangles(kernel)
     dilated = None
-    for shape in shapes:
-        layer = cv2.dilate(image, shape)
+    for kh, kw in shapes:
+        layer = morph_rect(image, kh, kw, True)
         dilated = layer if dilated is None else np.maximum(dilated, layer, out=dilated)
     closed = None
-    for shape in shapes:
-        layer = cv2.erode(dilated, shape)
+    for kh, kw in shapes:
+        layer = morph_rect(dilated, kh, kw, False)
         closed = layer if closed is None else np.minimum(closed, layer, out=closed)
     return closed
 
 
 def area_resize(image, height, width):
-    return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    if image.ndim == 2:
+        return resize_2d(image, height, width, area=True)
+    return np.stack([resize_2d(image[..., c], height, width, area=True) for c in range(image.shape[2])], axis=-1)
 
 
 def illumination_gain(image, inside, grid=14, smoothness=0.03, degree=4, chroma_degree=2, strength=1.0, max_gain=2.2,
@@ -119,7 +152,7 @@ def illumination_gain(image, inside, grid=14, smoothness=0.03, degree=4, chroma_
     detail_h, detail_w = max(16, int(round(h * detail_scale))), max(16, int(round(w * detail_scale)))
     detail = area_resize(image, detail_h, detail_w)
     kernel_side = max(3, int(round(close_frac * max(detail_h, detail_w))) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_side, kernel_side))
+    kernel = ellipse_kernel(kernel_side)
     detail_closed = close_ellipse(detail, kernel)
     scale = work_side / max(h, w)
     small_h, small_w = max(16, int(round(h * scale))), max(16, int(round(w * scale)))
@@ -209,7 +242,7 @@ def ink_levels(image, inside, low_percentile=0.01, high_percentile=0.9, low_targ
 
 def trim_bounds(inside, max_outside):
     height, width = inside.shape
-    integral = cv2.integral(inside.astype(np.uint8))
+    integral = np.pad(inside.astype(np.int64).cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
 
     def count(y0, y1, x0, x1):
         return int(integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0])

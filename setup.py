@@ -9,7 +9,7 @@ class OptionalBuildExt(build_ext):
         try:
             super().build_extension(extension)
         except Exception as error:
-            print(f"imgrectifier: native extension not built ({error}); falling back to OpenCV", file=sys.stderr)
+            print(f"imgrectifier: native extension not built ({error}); falling back to NumPy/Pillow", file=sys.stderr)
 
 
 openmp = [] if sys.platform == "darwin" else (["/openmp"] if sys.platform == "win32" else ["-fopenmp"])

@@ -1,47 +1,23 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "repository": "pstwh/imgrectifier",
-  "release": "v0.1.0",
+  "release": "v0.2.0",
   "files": {
-    "elongated.onnx": {
-      "sha256": "0fce90eee7252f02d9100dcdadb544cf84d55ecb6773ccc67013349907b7e54d",
-      "bytes": 14132666
-    },
-    "fallback.onnx": {
-      "sha256": "eb633ab6ab9a45cfa5b1ed8bd1ace38f4f12a366ba676af190a23ad5f4c31e4b",
-      "bytes": 14132666
-    },
-    "fallback_middle.onnx": {
-      "sha256": "954f524dabe306d1a94389143da9a9e84c9bced9bb4035e04578ea2e8e73915d",
-      "bytes": 21833648
-    },
-    "global.onnx": {
-      "sha256": "1e5909c3ab1b38e122f24b1981518e4b578edec1883f9bb940f0cfe19cf36f34",
-      "bytes": 9667649
-    },
-    "localizer.onnx": {
-      "sha256": "1cd712558becd48af49ef695b41129d4e2bf690ffe0db87b74842bf60c7caabe",
-      "bytes": 14132666
-    },
     "orientation.onnx": {
       "sha256": "2a3b8f072a4eedaa5e0d187597142f569a99f4017935073e2392c208964807c0",
       "bytes": 9075783
     },
-    "rectifier.onnx": {
-      "sha256": "f378b8962757a2e4c5314d5ba6151ca59268f9b5b60bc3c5484bc3d62c5c1427",
-      "bytes": 14132666
+    "physnet.onnx": {
+      "sha256": "112151d5482aad6f77404f43f1d6ce515b23263edd01d6c05dde93ae89644aa3",
+      "bytes": 9963077
     },
-    "rectifier_member0.onnx": {
-      "sha256": "ca59b9edf61f03744301acd74ef0799fae4321e811ea2ecaeede0a2422b8e8aa",
-      "bytes": 21833648
+    "refiner.onnx": {
+      "sha256": "81f13de2426913ca17ea277682e631a1488c2936c5376283a1e775b67b5ef2b8",
+      "bytes": 18917647
     },
-    "refiner0.onnx": {
-      "sha256": "0a370228fe58b1ab1dbe7acfb4e385934ee98e5fd9188a0bcb9b2947704498a1",
-      "bytes": 9081282
-    },
-    "refiner1.onnx": {
-      "sha256": "cbce002c30027fd07f45c1871ce31e1b9ecb5c511087d35d6edadc23946795eb",
-      "bytes": 16331579
+    "stage1.onnx": {
+      "sha256": "de0b830fb8bc3a1d1f1330a1988fcdd6af93b598e09b095ddbe5574f586a6a34",
+      "bytes": 26813685
     }
   }
 }

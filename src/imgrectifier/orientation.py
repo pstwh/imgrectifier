@@ -12,11 +12,16 @@ def orientation_windows(height, width):
     return windows
 
 
+def orientation_inputs(image, windows, size=448):
+    if image.dtype not in (np.uint8, np.float32):
+        image = image.astype(np.float32)
+    image = np.ascontiguousarray(image)
+    return np.stack([model_input(image, (x0, y0, x0 + w - 1, y0 + h - 1), size) for y0, x0, h, w in windows])
+
+
 def orientation_batch(image, size=448):
     height, width = image.shape[:2]
-    image = np.ascontiguousarray(image, dtype=np.float32)
-    return np.stack([model_input(image, (x0, y0, x0 + w - 1, y0 + h - 1), size)
-                     for y0, x0, h, w in orientation_windows(height, width)])
+    return orientation_inputs(image, orientation_windows(height, width), size=size)
 
 
 def log_softmax(logits):
@@ -32,6 +37,17 @@ def decide(logits, min_confidence=0.0, flip_confidence=None):
     return (best if confidence >= required else 0), confidence
 
 
-def predict(runner, image, min_confidence=0.0, flip_confidence=None):
-    logits = runner.run("orientation", orientation_batch(image))[0]
+def predict(runner, image, min_confidence=0.0, flip_confidence=None, fast_confidence=0.985):
+    height, width = image.shape[:2]
+    windows = orientation_windows(height, width)
+    if runner.device == "cpu" and fast_confidence is not None and fast_confidence < 1.0:
+        first_batch = orientation_inputs(image, windows[:1])
+        first_logits = runner.run("orientation", first_batch)[0]
+        first_turns, first_conf = decide(first_logits, min_confidence, flip_confidence)
+        if first_conf >= fast_confidence:
+            return first_turns, first_conf
+        rest_logits = runner.run("orientation", orientation_inputs(image, windows[1:]))[0]
+        logits = np.concatenate([first_logits, rest_logits], axis=0)
+        return decide(logits, min_confidence, flip_confidence)
+    logits = runner.run("orientation", orientation_inputs(image, windows))[0]
     return decide(logits, min_confidence, flip_confidence)

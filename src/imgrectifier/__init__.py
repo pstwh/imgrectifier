@@ -4,6 +4,6 @@ from .models import model_version
 from .pipeline import Rectifier, Result
 from .runtime import ModelRunner
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["Rectifier", "Result", "ModelRunner", "load_image", "unwarp", "download_models", "model_version", "__version__"]

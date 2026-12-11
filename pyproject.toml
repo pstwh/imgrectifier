@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imgrectifier"
-version = "0.1.0"
+version = "0.2.0"
 description = "Flatten photos of documents: page detection, dewarping, text straightening and orientation on onnxruntime"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Multimedia :: Graphics :: Capture :: Scanners",
 ]
-dependencies = ["numpy>=1.24", "opencv-python-headless>=4.8"]
+dependencies = ["numpy>=1.24", "pillow>=10"]
 
 [project.optional-dependencies]
 cpu = ["onnxruntime>=1.20"]

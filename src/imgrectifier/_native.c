@@ -1093,6 +1093,1116 @@ static PyObject *rotation_errors(PyObject *self, PyObject *args) {
     return Py_BuildValue("(dddd)", sums[0] / total, sums[1] / total, sums[2] / total, sums[3] / total);
 }
 
+HOT static void banded_cholesky_rank1(double *ab, Py_ssize_t stride, Py_ssize_t j, Py_ssize_t m) {
+    const double *col = ab + j * stride;
+    for (Py_ssize_t k = 1; k <= m; k++) {
+        double ljk = col[k];
+        if (ljk == 0.0) {
+            continue;
+        }
+        double *dst = ab + (j + k) * stride;
+        const double *src = col + k;
+        Py_ssize_t len = m - k + 1;
+        for (Py_ssize_t p = 0; p < len; p++) {
+            dst[p] -= ljk * src[p];
+        }
+    }
+}
+
+HOT static int solve_banded_spd_impl(double *ab, double *b, Py_ssize_t n, Py_ssize_t stride) {
+    Py_ssize_t bw = stride - 1;
+    for (Py_ssize_t j = 0; j < n; j++) {
+        double *col = ab + j * stride;
+        double diag = col[0];
+        if (diag <= 1e-15) {
+            diag = 1e-15;
+        }
+        double ljj = sqrt(diag);
+        col[0] = ljj;
+        double inv = 1.0 / ljj;
+        Py_ssize_t m = n - 1 - j;
+        if (m > bw) {
+            m = bw;
+        }
+        for (Py_ssize_t k = 1; k <= m; k++) {
+            col[k] *= inv;
+        }
+        if (m > 0) {
+            banded_cholesky_rank1(ab, stride, j, m);
+        }
+    }
+    for (Py_ssize_t j = 0; j < n; j++) {
+        const double *col = ab + j * stride;
+        double yj = b[j] / col[0];
+        b[j] = yj;
+        Py_ssize_t m = n - 1 - j;
+        if (m > bw) {
+            m = bw;
+        }
+        for (Py_ssize_t k = 1; k <= m; k++) {
+            b[j + k] -= col[k] * yj;
+        }
+    }
+    for (Py_ssize_t j = n - 1; j >= 0; j--) {
+        const double *col = ab + j * stride;
+        double sum = b[j];
+        Py_ssize_t m = n - 1 - j;
+        if (m > bw) {
+            m = bw;
+        }
+        for (Py_ssize_t k = 1; k <= m; k++) {
+            sum -= col[k] * b[j + k];
+        }
+        b[j] = sum / col[0];
+    }
+    return 0;
+}
+
+static PyObject *accumulate_banded(PyObject *self, PyObject *args) {
+    PyObject *band_obj, *rhs_obj, *cols_obj, *vals_obj, *beq_obj, *w_obj;
+    if (!PyArg_ParseTuple(args, "OOOOOO", &band_obj, &rhs_obj, &cols_obj, &vals_obj, &beq_obj, &w_obj)) {
+        return NULL;
+    }
+    Py_buffer band, rhs, cols, vals, beq, w;
+    if (get_buffer(band_obj, &band, 1, 2, 8) < 0) return NULL;
+    if (get_buffer(rhs_obj, &rhs, 1, 1, 8) < 0) { PyBuffer_Release(&band); return NULL; }
+    if (get_buffer(cols_obj, &cols, 0, 2, 4) < 0) { PyBuffer_Release(&band); PyBuffer_Release(&rhs); return NULL; }
+    if (get_buffer(vals_obj, &vals, 0, 2, 8) < 0) { PyBuffer_Release(&band); PyBuffer_Release(&rhs); PyBuffer_Release(&cols); return NULL; }
+    if (get_buffer(beq_obj, &beq, 0, 1, 8) < 0) { PyBuffer_Release(&band); PyBuffer_Release(&rhs); PyBuffer_Release(&cols); PyBuffer_Release(&vals); return NULL; }
+    if (get_buffer(w_obj, &w, 0, 1, 8) < 0) { PyBuffer_Release(&band); PyBuffer_Release(&rhs); PyBuffer_Release(&cols); PyBuffer_Release(&vals); PyBuffer_Release(&beq); return NULL; }
+
+    Py_ssize_t n = band.shape[0], stride = band.shape[1];
+    Py_ssize_t m = cols.shape[0], k = cols.shape[1];
+    int bad = (rhs.shape[0] != n || vals.shape[0] != m || vals.shape[1] != k || beq.shape[0] != m || w.shape[0] != m);
+    if (!bad) {
+        double *ab = (double *)band.buf;
+        double *rb = (double *)rhs.buf;
+        const int *ci = (const int *)cols.buf;
+        const double *vd = (const double *)vals.buf;
+        const double *bd = (const double *)beq.buf;
+        const double *wd = (const double *)w.buf;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t e = 0; e < m && !bad; e++) {
+            double we = wd[e];
+            double be = bd[e];
+            const int *ce = ci + e * k;
+            const double *ve = vd + e * k;
+            for (Py_ssize_t a = 0; a < k; a++) {
+                int ca = ce[a];
+                if (ca < 0 || ca >= n) {
+                    bad = 1;
+                    break;
+                }
+                double wva = we * ve[a];
+                rb[ca] += wva * be;
+                for (Py_ssize_t b = a; b < k; b++) {
+                    int cb = ce[b];
+                    if (cb < 0 || cb >= n) {
+                        bad = 1;
+                        break;
+                    }
+                    int lo = ca < cb ? ca : cb;
+                    int hi = ca < cb ? cb : ca;
+                    int diff = hi - lo;
+                    if (diff >= stride) {
+                        bad = 2;
+                        break;
+                    }
+                    double contrib = wva * ve[b];
+                    if (a == b) {
+                        ab[(Py_ssize_t)lo * stride] += contrib;
+                    } else if (diff == 0) {
+                        ab[(Py_ssize_t)lo * stride] += 2.0 * contrib;
+                    } else {
+                        ab[(Py_ssize_t)lo * stride + diff] += contrib;
+                    }
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&band);
+    PyBuffer_Release(&rhs);
+    PyBuffer_Release(&cols);
+    PyBuffer_Release(&vals);
+    PyBuffer_Release(&beq);
+    PyBuffer_Release(&w);
+    if (bad) {
+        PyErr_SetString(PyExc_ValueError, bad == 2 ? "equation exceeds banded matrix bandwidth" : "invalid shape or index for accumulate_banded");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *solve_banded_spd(PyObject *self, PyObject *args) {
+    PyObject *band_obj, *rhs_obj;
+    if (!PyArg_ParseTuple(args, "OO", &band_obj, &rhs_obj)) {
+        return NULL;
+    }
+    Py_buffer band, rhs;
+    if (get_buffer(band_obj, &band, 1, 2, 8) < 0) return NULL;
+    if (get_buffer(rhs_obj, &rhs, 1, 1, 8) < 0) { PyBuffer_Release(&band); return NULL; }
+    Py_ssize_t n = band.shape[0], stride = band.shape[1];
+    if (rhs.shape[0] != n || stride < 1) {
+        PyBuffer_Release(&band);
+        PyBuffer_Release(&rhs);
+        PyErr_SetString(PyExc_ValueError, "invalid shapes for solve_banded_spd");
+        return NULL;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    solve_banded_spd_impl((double *)band.buf, (double *)rhs.buf, n, stride);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&band);
+    PyBuffer_Release(&rhs);
+    Py_RETURN_NONE;
+}
+
+static void edt_1d(const double *f, Py_ssize_t n, double *out_d, int *out_q, int *v, double *z) {
+    const double inf = 1e20;
+    Py_ssize_t k = -1;
+    for (Py_ssize_t q = 0; q < n; q++) {
+        if (f[q] >= inf * 0.5) {
+            continue;
+        }
+        double s = -inf;
+        while (k >= 0) {
+            Py_ssize_t vk = v[k];
+            s = ((f[q] + (double)(q * q)) - (f[vk] + (double)(vk * vk))) / (2.0 * (double)(q - vk));
+            if (s <= z[k]) {
+                k--;
+            } else {
+                break;
+            }
+        }
+        k++;
+        v[k] = (int)q;
+        z[k] = (k == 0) ? -inf : s;
+        z[k + 1] = inf;
+    }
+    if (k < 0) {
+        for (Py_ssize_t p = 0; p < n; p++) {
+            out_d[p] = inf;
+            out_q[p] = 0;
+        }
+        return;
+    }
+    Py_ssize_t j = 0;
+    for (Py_ssize_t p = 0; p < n; p++) {
+        while (z[j + 1] < (double)p) {
+            j++;
+        }
+        int q = v[j];
+        double diff = (double)(p - q);
+        out_d[p] = diff * diff + f[q];
+        out_q[p] = q;
+    }
+}
+
+static PyObject *edt_nearest(PyObject *self, PyObject *args) {
+    PyObject *mask_obj, *dist_obj, *ny_obj, *nx_obj;
+    if (!PyArg_ParseTuple(args, "OOOO", &mask_obj, &dist_obj, &ny_obj, &nx_obj)) {
+        return NULL;
+    }
+    Py_buffer mask, dist, ny, nx;
+    if (get_buffer(mask_obj, &mask, 0, 2, 1) < 0) return NULL;
+    if (get_buffer(dist_obj, &dist, 1, 2, 4) < 0) { PyBuffer_Release(&mask); return NULL; }
+    if (get_buffer(ny_obj, &ny, 1, 2, 4) < 0) { PyBuffer_Release(&mask); PyBuffer_Release(&dist); return NULL; }
+    if (get_buffer(nx_obj, &nx, 1, 2, 4) < 0) { PyBuffer_Release(&mask); PyBuffer_Release(&dist); PyBuffer_Release(&ny); return NULL; }
+
+    Py_ssize_t h = mask.shape[0], w = mask.shape[1];
+    if (dist.shape[0] != h || dist.shape[1] != w || ny.shape[0] != h || ny.shape[1] != w || nx.shape[0] != h || nx.shape[1] != w) {
+        PyBuffer_Release(&mask); PyBuffer_Release(&dist); PyBuffer_Release(&ny); PyBuffer_Release(&nx);
+        PyErr_SetString(PyExc_ValueError, "all arrays must have identical 2D shape");
+        return NULL;
+    }
+    Py_ssize_t max_dim = h > w ? h : w;
+    double *row_d = (double *)malloc(sizeof(double) * (size_t)(h * w));
+    int *row_nx = (int *)malloc(sizeof(int) * (size_t)(h * w));
+    double *f = (double *)malloc(sizeof(double) * (size_t)max_dim);
+    double *col_d = (double *)malloc(sizeof(double) * (size_t)h);
+    int *col_ny = (int *)malloc(sizeof(int) * (size_t)h);
+    int *v = (int *)malloc(sizeof(int) * (size_t)max_dim);
+    double *z = (double *)malloc(sizeof(double) * (size_t)(max_dim + 1));
+    int failed = (!row_d || !row_nx || !f || !col_d || !col_ny || !v || !z);
+    if (!failed) {
+        const unsigned char *m = (const unsigned char *)mask.buf;
+        float *dout = (float *)dist.buf;
+        int *nyout = (int *)ny.buf;
+        int *nxout = (int *)nx.buf;
+        const double inf = 1e20;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t y = 0; y < h; y++) {
+            const unsigned char *mr = m + y * w;
+            for (Py_ssize_t x = 0; x < w; x++) {
+                f[x] = mr[x] ? 0.0 : inf;
+            }
+            edt_1d(f, w, row_d + y * w, row_nx + y * w, v, z);
+        }
+        for (Py_ssize_t x = 0; x < w; x++) {
+            for (Py_ssize_t y = 0; y < h; y++) {
+                f[y] = row_d[y * w + x];
+            }
+            edt_1d(f, h, col_d, col_ny, v, z);
+            for (Py_ssize_t y = 0; y < h; y++) {
+                int qy = col_ny[y];
+                dout[y * w + x] = (float)sqrt(col_d[y]);
+                nyout[y * w + x] = qy;
+                nxout[y * w + x] = row_nx[(Py_ssize_t)qy * w + x];
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    free(row_d); free(row_nx); free(f); free(col_d); free(col_ny); free(v); free(z);
+    PyBuffer_Release(&mask); PyBuffer_Release(&dist); PyBuffer_Release(&ny); PyBuffer_Release(&nx);
+    if (failed) return PyErr_NoMemory();
+    Py_RETURN_NONE;
+}
+
+static inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline Py_ssize_t clamp_idx(Py_ssize_t v, Py_ssize_t hi) {
+    return v < 0 ? 0 : (v > hi ? hi : v);
+}
+
+static inline float sample_flow_extrap(const float *plane, Py_ssize_t s, Py_ssize_t pad, double x, double y) {
+    double fx = x - (double)pad;
+    double fy = y - (double)pad;
+    double bx0 = 0.0, bx1 = (double)(s - 1);
+    double by0 = 0.0, by1 = (double)(s - 1);
+    double cx = fx < bx0 ? bx0 : (fx > bx1 ? bx1 : fx);
+    double cy = fy < by0 ? by0 : (fy > by1 ? by1 : fy);
+    Py_ssize_t x0 = (Py_ssize_t)cx, y0 = (Py_ssize_t)cy;
+    if (x0 > s - 1) x0 = s - 1;
+    if (y0 > s - 1) y0 = s - 1;
+    Py_ssize_t x1 = x0 < s - 1 ? x0 + 1 : x0;
+    Py_ssize_t y1 = y0 < s - 1 ? y0 + 1 : y0;
+    double tx = cx - (double)x0, ty = cy - (double)y0;
+    double val = (1.0 - ty) * ((1.0 - tx) * plane[y0 * s + x0] + tx * plane[y0 * s + x1])
+               + ty * ((1.0 - tx) * plane[y1 * s + x0] + tx * plane[y1 * s + x1]);
+    if (fx < 0.0 && s > 8) {
+        double slope_l = ((1.0 - ty) * (plane[y0 * s] - plane[y0 * s + 8]) + ty * (plane[y1 * s] - plane[y1 * s + 8])) * 0.125;
+        val += slope_l * (-fx);
+    } else if (fx > bx1 && s > 8) {
+        double slope_r = ((1.0 - ty) * (plane[y0 * s + (s - 1)] - plane[y0 * s + (s - 9)])
+                        + ty * (plane[y1 * s + (s - 1)] - plane[y1 * s + (s - 9)])) * 0.125;
+        val += slope_r * (fx - bx1);
+    }
+    if (fy < 0.0 && s > 8) {
+        double top0 = (1.0 - tx) * plane[x0] + tx * plane[x1];
+        double top8 = (1.0 - tx) * plane[8 * s + x0] + tx * plane[8 * s + x1];
+        if (fx < 0.0) {
+            top0 += (plane[0] - plane[8]) * 0.125 * (-fx);
+            top8 += (plane[8 * s] - plane[8 * s + 8]) * 0.125 * (-fx);
+        } else if (fx > bx1) {
+            top0 += (plane[s - 1] - plane[s - 9]) * 0.125 * (fx - bx1);
+            top8 += (plane[8 * s + s - 1] - plane[8 * s + s - 9]) * 0.125 * (fx - bx1);
+        }
+        val += (top0 - top8) * 0.125 * (-fy);
+    } else if (fy > by1 && s > 8) {
+        double bot0 = (1.0 - tx) * plane[(s - 1) * s + x0] + tx * plane[(s - 1) * s + x1];
+        double bot8 = (1.0 - tx) * plane[(s - 9) * s + x0] + tx * plane[(s - 9) * s + x1];
+        if (fx < 0.0) {
+            bot0 += (plane[(s - 1) * s] - plane[(s - 1) * s + 8]) * 0.125 * (-fx);
+            bot8 += (plane[(s - 9) * s] - plane[(s - 9) * s + 8]) * 0.125 * (-fx);
+        } else if (fx > bx1) {
+            bot0 += (plane[(s - 1) * s + s - 1] - plane[(s - 1) * s + s - 9]) * 0.125 * (fx - bx1);
+            bot8 += (plane[(s - 9) * s + s - 1] - plane[(s - 9) * s + s - 9]) * 0.125 * (fx - bx1);
+        }
+        val += (bot0 - bot8) * 0.125 * (fy - by1);
+    }
+    return (float)val;
+}
+
+static inline float sample_u8_const0(const unsigned char *img, Py_ssize_t h, Py_ssize_t w, float px, float py, int c) {
+    if (px < -1.0f || py < -1.0f || px > (float)w || py > (float)h) {
+        return 0.0f;
+    }
+    Py_ssize_t x0 = (Py_ssize_t)floorf(px);
+    Py_ssize_t y0 = (Py_ssize_t)floorf(py);
+    float tx = px - (float)x0;
+    float ty = py - (float)y0;
+    Py_ssize_t x1 = x0 + 1, y1 = y0 + 1;
+    float v00 = (x0 >= 0 && x0 < w && y0 >= 0 && y0 < h) ? (float)img[(y0 * w + x0) * 3 + c] : 0.0f;
+    float v01 = (x1 >= 0 && x1 < w && y0 >= 0 && y0 < h) ? (float)img[(y0 * w + x1) * 3 + c] : 0.0f;
+    float v10 = (x0 >= 0 && x0 < w && y1 >= 0 && y1 < h) ? (float)img[(y1 * w + x0) * 3 + c] : 0.0f;
+    float v11 = (x1 >= 0 && x1 < w && y1 >= 0 && y1 < h) ? (float)img[(y1 * w + x1) * 3 + c] : 0.0f;
+    float top = (1.0f - tx) * v00 + tx * v01;
+    float bot = (1.0f - tx) * v10 + tx * v11;
+    return (1.0f - ty) * top + ty * bot;
+}
+
+HOT static void warp_u8_row(const unsigned char *pixels, Py_ssize_t height, Py_ssize_t width, const float *fx_plane,
+                            const float *fy_plane, Py_ssize_t flow_w, Py_ssize_t out_w, const Taps *cols,
+                            Py_ssize_t fy0, Py_ssize_t fy1, double wy, unsigned char *out_row, unsigned char *mask_row,
+                            unsigned char fill) {
+    const float w_scale = (float)(width - 1), h_scale = (float)(height - 1);
+    const float wyf = (float)wy, iwyf = 1.0f - wyf;
+    for (Py_ssize_t j = 0; j < out_w; j++) {
+        Py_ssize_t fx0 = cols->lower[j], fx1 = cols->upper[j];
+        float wxf = (float)cols->fraction[j], iwxf = 1.0f - wxf;
+        Py_ssize_t a = fy0 * flow_w + fx0, b = fy0 * flow_w + fx1, c = fy1 * flow_w + fx0, d = fy1 * flow_w + fx1;
+        float u = iwyf * (iwxf * fx_plane[a] + wxf * fx_plane[b]) + wyf * (iwxf * fx_plane[c] + wxf * fx_plane[d]);
+        float v = iwyf * (iwxf * fy_plane[a] + wxf * fy_plane[b]) + wyf * (iwxf * fy_plane[c] + wxf * fy_plane[d]);
+        if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+            mask_row[j] = 1;
+            float px = u * w_scale, py = v * h_scale;
+            Py_ssize_t x0 = (Py_ssize_t)px, y0 = (Py_ssize_t)py;
+            if (x0 > width - 1) x0 = width - 1;
+            if (y0 > height - 1) y0 = height - 1;
+            Py_ssize_t x1 = x0 < width - 1 ? x0 + 1 : x0;
+            Py_ssize_t y1 = y0 < height - 1 ? y0 + 1 : y0;
+            float tx = px - (float)x0, ty = py - (float)y0;
+            float itx = 1.0f - tx, ity = 1.0f - ty;
+            const unsigned char *p00 = pixels + (y0 * width + x0) * 3;
+            const unsigned char *p01 = pixels + (y0 * width + x1) * 3;
+            const unsigned char *p10 = pixels + (y1 * width + x0) * 3;
+            const unsigned char *p11 = pixels + (y1 * width + x1) * 3;
+            unsigned char *dst = out_row + j * 3;
+            for (int k = 0; k < 3; k++) {
+                float top = itx * (float)p00[k] + tx * (float)p01[k];
+                float bot = itx * (float)p10[k] + tx * (float)p11[k];
+                int val = (int)(ity * top + ty * bot + 0.5f);
+                dst[k] = (unsigned char)(val < 0 ? 0 : (val > 255 ? 255 : val));
+            }
+        } else {
+            mask_row[j] = 0;
+            unsigned char *dst = out_row + j * 3;
+            dst[0] = fill;
+            dst[1] = fill;
+            dst[2] = fill;
+        }
+    }
+}
+
+static PyObject *warp_u8(PyObject *self, PyObject *args) {
+    PyObject *image_obj, *flow_obj, *out_obj, *inside_obj;
+    int fill, threads;
+    if (!PyArg_ParseTuple(args, "OOOOii", &image_obj, &flow_obj, &out_obj, &inside_obj, &fill, &threads)) {
+        return NULL;
+    }
+    Py_buffer image, flow, output, inside;
+    if (get_buffer(image_obj, &image, 0, 3, 1) < 0) return NULL;
+    if (get_buffer(flow_obj, &flow, 0, 3, 4) < 0) { PyBuffer_Release(&image); return NULL; }
+    if (get_buffer(out_obj, &output, 1, 3, 1) < 0) { PyBuffer_Release(&image); PyBuffer_Release(&flow); return NULL; }
+    if (get_buffer(inside_obj, &inside, 1, 2, 1) < 0) { PyBuffer_Release(&image); PyBuffer_Release(&flow); PyBuffer_Release(&output); return NULL; }
+    if (image.shape[2] != 3 || output.shape[2] != 3 || flow.shape[0] != 2 ||
+        inside.shape[0] != output.shape[0] || inside.shape[1] != output.shape[1]) {
+        PyBuffer_Release(&image); PyBuffer_Release(&flow); PyBuffer_Release(&output); PyBuffer_Release(&inside);
+        PyErr_SetString(PyExc_ValueError, "invalid shapes for warp_u8");
+        return NULL;
+    }
+    Py_ssize_t height = image.shape[0], width = image.shape[1];
+    Py_ssize_t flow_h = flow.shape[1], flow_w = flow.shape[2];
+    Py_ssize_t out_h = output.shape[0], out_w = output.shape[1];
+    const unsigned char *pixels = (const unsigned char *)image.buf;
+    const float *fx = (const float *)flow.buf;
+    const float *fy = fx + flow_h * flow_w;
+    unsigned char *out = (unsigned char *)output.buf;
+    unsigned char *mask = (unsigned char *)inside.buf;
+    double scale_y = out_h > 1 ? (double)(float)((double)(flow_h - 1) / (double)(out_h - 1)) : 0.0;
+    double scale_x = out_w > 1 ? (double)(float)((double)(flow_w - 1) / (double)(out_w - 1)) : 0.0;
+    Taps columns;
+    int failed = align_taps(&columns, out_w, scale_x, flow_w, 1);
+    unsigned char fill_u8 = (unsigned char)(fill < 0 ? 0 : (fill > 255 ? 255 : fill));
+    if (!failed) {
+        Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+        if (threads > 0) omp_set_num_threads(threads);
+#pragma omp parallel for schedule(static)
+#endif
+        for (Py_ssize_t i = 0; i < out_h; i++) {
+            Py_ssize_t fy0, fy1;
+            double wy;
+            align_tap((double)(float)(scale_y * (double)i), flow_h, &fy0, &fy1, &wy);
+            warp_u8_row(pixels, height, width, fx, fy, flow_w, out_w, &columns, fy0, fy1, wy,
+                        out + i * out_w * 3, mask + i * out_w, fill_u8);
+        }
+        Py_END_ALLOW_THREADS
+    }
+    free_taps(&columns);
+    PyBuffer_Release(&image); PyBuffer_Release(&flow); PyBuffer_Release(&output); PyBuffer_Release(&inside);
+    if (failed) return PyErr_NoMemory();
+    Py_RETURN_NONE;
+}
+
+static PyObject *resize_rgb(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *dst_obj;
+    int area, threads;
+    if (!PyArg_ParseTuple(args, "OOii", &src_obj, &dst_obj, &area, &threads)) return NULL;
+    Py_buffer src, dst;
+    if (get_buffer(src_obj, &src, 0, 3, 1) < 0) return NULL;
+    if (get_buffer(dst_obj, &dst, 1, 3, 1) < 0) { PyBuffer_Release(&src); return NULL; }
+    if (src.shape[2] != 3 || dst.shape[2] != 3) {
+        PyBuffer_Release(&src); PyBuffer_Release(&dst);
+        PyErr_SetString(PyExc_ValueError, "expected HxWx3 uint8 arrays");
+        return NULL;
+    }
+    Py_ssize_t in_h = src.shape[0], in_w = src.shape[1], out_h = dst.shape[0], out_w = dst.shape[1];
+    const unsigned char *in = (const unsigned char *)src.buf;
+    unsigned char *out = (unsigned char *)dst.buf;
+    double scale_y = (double)in_h / (double)out_h;
+    double scale_x = (double)in_w / (double)out_w;
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#endif
+    if (area && (in_h > out_h || in_w > out_w)) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (Py_ssize_t dy = 0; dy < out_h; dy++) {
+            double sy0 = dy * scale_y, sy1 = (dy + 1) * scale_y;
+            Py_ssize_t iy0 = (Py_ssize_t)floor(sy0), iy1 = (Py_ssize_t)ceil(sy1);
+            if (iy0 < 0) iy0 = 0;
+            if (iy1 > in_h) iy1 = in_h;
+            unsigned char *row = out + dy * out_w * 3;
+            for (Py_ssize_t dx = 0; dx < out_w; dx++) {
+                double sx0 = dx * scale_x, sx1 = (dx + 1) * scale_x;
+                Py_ssize_t ix0 = (Py_ssize_t)floor(sx0), ix1 = (Py_ssize_t)ceil(sx1);
+                if (ix0 < 0) ix0 = 0;
+                if (ix1 > in_w) ix1 = in_w;
+                double acc[3] = {0.0, 0.0, 0.0};
+                double wsum = 0.0;
+                for (Py_ssize_t y = iy0; y < iy1; y++) {
+                    double wy = fmin((double)(y + 1), sy1) - fmax((double)y, sy0);
+                    if (wy <= 0.0) continue;
+                    const unsigned char *in_row = in + y * in_w * 3;
+                    for (Py_ssize_t x = ix0; x < ix1; x++) {
+                        double wx = fmin((double)(x + 1), sx1) - fmax((double)x, sx0);
+                        if (wx <= 0.0) continue;
+                        double w = wx * wy;
+                        wsum += w;
+                        const unsigned char *p = in_row + x * 3;
+                        acc[0] += w * p[0];
+                        acc[1] += w * p[1];
+                        acc[2] += w * p[2];
+                    }
+                }
+                double inv = wsum > 0.0 ? 1.0 / wsum : 0.0;
+                for (int c = 0; c < 3; c++) {
+                    int v = (int)(acc[c] * inv + 0.5);
+                    row[dx * 3 + c] = (unsigned char)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+            }
+        }
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (Py_ssize_t dy = 0; dy < out_h; dy++) {
+            double fy = ((double)dy + 0.5) * scale_y - 0.5;
+            Py_ssize_t y0 = (Py_ssize_t)floor(fy);
+            double wy = fy - (double)y0;
+            Py_ssize_t y1 = clamp_idx(y0 + 1, in_h - 1);
+            y0 = clamp_idx(y0, in_h - 1);
+            const unsigned char *r0 = in + y0 * in_w * 3;
+            const unsigned char *r1 = in + y1 * in_w * 3;
+            unsigned char *row = out + dy * out_w * 3;
+            for (Py_ssize_t dx = 0; dx < out_w; dx++) {
+                double fx = ((double)dx + 0.5) * scale_x - 0.5;
+                Py_ssize_t x0 = (Py_ssize_t)floor(fx);
+                double wx = fx - (double)x0;
+                Py_ssize_t x1 = clamp_idx(x0 + 1, in_w - 1);
+                x0 = clamp_idx(x0, in_w - 1);
+                for (int c = 0; c < 3; c++) {
+                    double top = (1.0 - wx) * r0[x0 * 3 + c] + wx * r0[x1 * 3 + c];
+                    double bot = (1.0 - wx) * r1[x0 * 3 + c] + wx * r1[x1 * 3 + c];
+                    int v = (int)((1.0 - wy) * top + wy * bot + 0.5);
+                    row[dx * 3 + c] = (unsigned char)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&src); PyBuffer_Release(&dst);
+    Py_RETURN_NONE;
+}
+
+static PyObject *resize_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *dst_obj;
+    int area, threads;
+    if (!PyArg_ParseTuple(args, "OOii", &src_obj, &dst_obj, &area, &threads)) return NULL;
+    Py_buffer src, dst;
+    if (get_buffer(src_obj, &src, 0, 2, 4) < 0) return NULL;
+    if (get_buffer(dst_obj, &dst, 1, 2, 4) < 0) { PyBuffer_Release(&src); return NULL; }
+    Py_ssize_t in_h = src.shape[0], in_w = src.shape[1], out_h = dst.shape[0], out_w = dst.shape[1];
+    const float *in = (const float *)src.buf;
+    float *out = (float *)dst.buf;
+    double scale_y = (double)in_h / (double)out_h;
+    double scale_x = (double)in_w / (double)out_w;
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#endif
+    if (area && (in_h > out_h || in_w > out_w)) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (Py_ssize_t dy = 0; dy < out_h; dy++) {
+            double sy0 = dy * scale_y, sy1 = (dy + 1) * scale_y;
+            Py_ssize_t iy0 = (Py_ssize_t)floor(sy0), iy1 = (Py_ssize_t)ceil(sy1);
+            if (iy0 < 0) iy0 = 0;
+            if (iy1 > in_h) iy1 = in_h;
+            float *row = out + dy * out_w;
+            for (Py_ssize_t dx = 0; dx < out_w; dx++) {
+                double sx0 = dx * scale_x, sx1 = (dx + 1) * scale_x;
+                Py_ssize_t ix0 = (Py_ssize_t)floor(sx0), ix1 = (Py_ssize_t)ceil(sx1);
+                if (ix0 < 0) ix0 = 0;
+                if (ix1 > in_w) ix1 = in_w;
+                double acc = 0.0, wsum = 0.0;
+                for (Py_ssize_t y = iy0; y < iy1; y++) {
+                    double wy = fmin((double)(y + 1), sy1) - fmax((double)y, sy0);
+                    if (wy <= 0.0) continue;
+                    const float *in_row = in + y * in_w;
+                    for (Py_ssize_t x = ix0; x < ix1; x++) {
+                        double wx = fmin((double)(x + 1), sx1) - fmax((double)x, sx0);
+                        if (wx <= 0.0) continue;
+                        double w = wx * wy;
+                        wsum += w;
+                        acc += w * (double)in_row[x];
+                    }
+                }
+                row[dx] = (float)(wsum > 0.0 ? acc / wsum : 0.0);
+            }
+        }
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (Py_ssize_t dy = 0; dy < out_h; dy++) {
+            double fy = ((double)dy + 0.5) * scale_y - 0.5;
+            Py_ssize_t y0 = (Py_ssize_t)floor(fy);
+            double wy = fy - (double)y0;
+            Py_ssize_t y1 = clamp_idx(y0 + 1, in_h - 1);
+            y0 = clamp_idx(y0, in_h - 1);
+            const float *r0 = in + y0 * in_w;
+            const float *r1 = in + y1 * in_w;
+            float *row = out + dy * out_w;
+            for (Py_ssize_t dx = 0; dx < out_w; dx++) {
+                double fx = ((double)dx + 0.5) * scale_x - 0.5;
+                Py_ssize_t x0 = (Py_ssize_t)floor(fx);
+                double wx = fx - (double)x0;
+                Py_ssize_t x1 = clamp_idx(x0 + 1, in_w - 1);
+                x0 = clamp_idx(x0, in_w - 1);
+                double top = (1.0 - wx) * r0[x0] + wx * r0[x1];
+                double bot = (1.0 - wx) * r1[x0] + wx * r1[x1];
+                row[dx] = (float)((1.0 - wy) * top + wy * bot);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&src); PyBuffer_Release(&dst);
+    Py_RETURN_NONE;
+}
+
+static PyObject *remap_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *mx_obj, *my_obj, *dst_obj;
+    int threads;
+    if (!PyArg_ParseTuple(args, "OOOOi", &src_obj, &mx_obj, &my_obj, &dst_obj, &threads)) return NULL;
+    Py_buffer src, mx, my, dst;
+    if (get_buffer(src_obj, &src, 0, 2, 4) < 0) return NULL;
+    if (get_buffer(mx_obj, &mx, 0, 2, 4) < 0) { PyBuffer_Release(&src); return NULL; }
+    if (get_buffer(my_obj, &my, 0, 2, 4) < 0) { PyBuffer_Release(&src); PyBuffer_Release(&mx); return NULL; }
+    if (get_buffer(dst_obj, &dst, 1, 2, 4) < 0) { PyBuffer_Release(&src); PyBuffer_Release(&mx); PyBuffer_Release(&my); return NULL; }
+    Py_ssize_t sh = src.shape[0], sw = src.shape[1];
+    Py_ssize_t oh = dst.shape[0], ow = dst.shape[1];
+    if (mx.shape[0] != oh || mx.shape[1] != ow || my.shape[0] != oh || my.shape[1] != ow) {
+        PyBuffer_Release(&src); PyBuffer_Release(&mx); PyBuffer_Release(&my); PyBuffer_Release(&dst);
+        PyErr_SetString(PyExc_ValueError, "map and dst shapes must match");
+        return NULL;
+    }
+    const float *in = (const float *)src.buf;
+    const float *mapx = (const float *)mx.buf;
+    const float *mapy = (const float *)my.buf;
+    float *out = (float *)dst.buf;
+    Py_ssize_t total = oh * ow;
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#pragma omp parallel for schedule(static) if (total >= 16384)
+#endif
+    for (Py_ssize_t idx = 0; idx < total; idx++) {
+        float px = mapx[idx], py = mapy[idx];
+        Py_ssize_t x0 = (Py_ssize_t)floorf(px), y0 = (Py_ssize_t)floorf(py);
+        float tx = px - (float)x0, ty = py - (float)y0;
+        Py_ssize_t x1 = clamp_idx(x0 + 1, sw - 1);
+        Py_ssize_t y1 = clamp_idx(y0 + 1, sh - 1);
+        x0 = clamp_idx(x0, sw - 1);
+        y0 = clamp_idx(y0, sh - 1);
+        if (px <= 0.0f) { x0 = x1 = 0; tx = 0.0f; } else if (px >= (float)(sw - 1)) { x0 = x1 = sw - 1; tx = 0.0f; }
+        if (py <= 0.0f) { y0 = y1 = 0; ty = 0.0f; } else if (py >= (float)(sh - 1)) { y0 = y1 = sh - 1; ty = 0.0f; }
+        float top = (1.0f - tx) * in[y0 * sw + x0] + tx * in[y0 * sw + x1];
+        float bot = (1.0f - tx) * in[y1 * sw + x0] + tx * in[y1 * sw + x1];
+        out[idx] = (1.0f - ty) * top + ty * bot;
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&src); PyBuffer_Release(&mx); PyBuffer_Release(&my); PyBuffer_Release(&dst);
+    Py_RETURN_NONE;
+}
+
+static PyObject *refiner_prep(PyObject *self, PyObject *args) {
+    PyObject *photo_obj, *flow_obj, *vflow_obj, *rect_obj;
+    Py_ssize_t pad;
+    int threads;
+    if (!PyArg_ParseTuple(args, "OOnOOi", &photo_obj, &flow_obj, &pad, &vflow_obj, &rect_obj, &threads)) return NULL;
+    Py_buffer photo, flow, vflow, rect;
+    if (get_buffer(photo_obj, &photo, 0, 3, 1) < 0) return NULL;
+    if (get_buffer(flow_obj, &flow, 0, 3, 4) < 0) { PyBuffer_Release(&photo); return NULL; }
+    if (get_buffer(vflow_obj, &vflow, 1, 3, 4) < 0) { PyBuffer_Release(&photo); PyBuffer_Release(&flow); return NULL; }
+    if (get_buffer(rect_obj, &rect, 1, 3, 4) < 0) { PyBuffer_Release(&photo); PyBuffer_Release(&flow); PyBuffer_Release(&vflow); return NULL; }
+    Py_ssize_t ph = photo.shape[0], pw = photo.shape[1];
+    Py_ssize_t s = flow.shape[1];
+    Py_ssize_t view = vflow.shape[1];
+    if (photo.shape[2] != 3 || flow.shape[0] != 2 || flow.shape[2] != s ||
+        vflow.shape[0] != 2 || vflow.shape[2] != view || rect.shape[0] != 3 || rect.shape[1] != view || rect.shape[2] != view) {
+        PyBuffer_Release(&photo); PyBuffer_Release(&flow); PyBuffer_Release(&vflow); PyBuffer_Release(&rect);
+        PyErr_SetString(PyExc_ValueError, "invalid shapes for refiner_prep");
+        return NULL;
+    }
+    const unsigned char *img = (const unsigned char *)photo.buf;
+    const float *fx = (const float *)flow.buf;
+    const float *fy = fx + s * s;
+    float *vfx = (float *)vflow.buf;
+    float *vfy = vfx + view * view;
+    float *r0 = (float *)rect.buf;
+    float *r1 = r0 + view * view;
+    float *r2 = r1 + view * view;
+    Py_ssize_t full = s + 2 * pad;
+    double step = view > 1 ? (double)(full - 1) / (double)(view - 1) : 0.0;
+    float pw_s = (float)(pw - 1), ph_s = (float)(ph - 1);
+    const float inv255 = 1.0f / 255.0f;
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#pragma omp parallel for schedule(static)
+#endif
+    for (Py_ssize_t i = 0; i < view; i++) {
+        double gy = (double)i * step;
+        for (Py_ssize_t j = 0; j < view; j++) {
+            double gx = (double)j * step;
+            float u = sample_flow_extrap(fx, s, pad, gx, gy);
+            float v = sample_flow_extrap(fy, s, pad, gx, gy);
+            Py_ssize_t idx = i * view + j;
+            vfx[idx] = u;
+            vfy[idx] = v;
+            float px = u * pw_s, py = v * ph_s;
+            r0[idx] = sample_u8_const0(img, ph, pw, px, py, 0) * inv255;
+            r1[idx] = sample_u8_const0(img, ph, pw, px, py, 1) * inv255;
+            r2[idx] = sample_u8_const0(img, ph, pw, px, py, 2) * inv255;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&photo); PyBuffer_Release(&flow); PyBuffer_Release(&vflow); PyBuffer_Release(&rect);
+    Py_RETURN_NONE;
+}
+
+static PyObject *refiner_compose(PyObject *self, PyObject *args) {
+    PyObject *flow_obj, *res_obj, *out_obj;
+    Py_ssize_t pad;
+    int threads;
+    if (!PyArg_ParseTuple(args, "OOnOi", &flow_obj, &res_obj, &pad, &out_obj, &threads)) return NULL;
+    Py_buffer flow, res, out;
+    if (get_buffer(flow_obj, &flow, 0, 3, 4) < 0) return NULL;
+    if (get_buffer(res_obj, &res, 0, 3, 4) < 0) { PyBuffer_Release(&flow); return NULL; }
+    if (get_buffer(out_obj, &out, 1, 3, 4) < 0) { PyBuffer_Release(&flow); PyBuffer_Release(&res); return NULL; }
+    Py_ssize_t s = flow.shape[1], cells = res.shape[1];
+    if (flow.shape[0] != 2 || flow.shape[2] != s || res.shape[0] != 2 || res.shape[2] != cells ||
+        out.shape[0] != 2 || out.shape[1] != s || out.shape[2] != s) {
+        PyBuffer_Release(&flow); PyBuffer_Release(&res); PyBuffer_Release(&out);
+        PyErr_SetString(PyExc_ValueError, "invalid shapes for refiner_compose");
+        return NULL;
+    }
+    const float *fx = (const float *)flow.buf;
+    const float *fy = fx + s * s;
+    const float *rx = (const float *)res.buf;
+    const float *ry = rx + cells * cells;
+    float *ox = (float *)out.buf;
+    float *oy = ox + s * s;
+    Py_ssize_t full = s + 2 * pad;
+    double c_scale = (double)(cells - 1) / (double)(full - 1);
+    double r_scale = (double)(full - 1);
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#pragma omp parallel for schedule(static)
+#endif
+    for (Py_ssize_t i = 0; i < s; i++) {
+        double cy = (double)(pad + i) * c_scale;
+        Py_ssize_t cy0 = clamp_idx((Py_ssize_t)floor(cy), cells - 1);
+        Py_ssize_t cy1 = clamp_idx(cy0 + 1, cells - 1);
+        double wy = cy - (double)cy0;
+        for (Py_ssize_t j = 0; j < s; j++) {
+            double cx = (double)(pad + j) * c_scale;
+            Py_ssize_t cx0 = clamp_idx((Py_ssize_t)floor(cx), cells - 1);
+            Py_ssize_t cx1 = clamp_idx(cx0 + 1, cells - 1);
+            double wx = cx - (double)cx0;
+            double dx = (1.0 - wy) * ((1.0 - wx) * rx[cy0 * cells + cx0] + wx * rx[cy0 * cells + cx1])
+                      + wy * ((1.0 - wx) * rx[cy1 * cells + cx0] + wx * rx[cy1 * cells + cx1]);
+            double dy = (1.0 - wy) * ((1.0 - wx) * ry[cy0 * cells + cx0] + wx * ry[cy0 * cells + cx1])
+                      + wy * ((1.0 - wx) * ry[cy1 * cells + cx0] + wx * ry[cy1 * cells + cx1]);
+            double mx = (double)j + dx * r_scale + (double)pad;
+            double my = (double)i + dy * r_scale + (double)pad;
+            if (mx < 0.0) mx = 0.0; else if (mx > (double)(full - 1)) mx = (double)(full - 1);
+            if (my < 0.0) my = 0.0; else if (my > (double)(full - 1)) my = (double)(full - 1);
+            Py_ssize_t idx = i * s + j;
+            ox[idx] = sample_flow_extrap(fx, s, pad, mx, my);
+            oy[idx] = sample_flow_extrap(fy, s, pad, mx, my);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&flow); PyBuffer_Release(&res); PyBuffer_Release(&out);
+    Py_RETURN_NONE;
+}
+
+static PyObject *sep_conv_2d(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *kx_obj, *ky_obj, *dst_obj;
+    int replicate, threads;
+    if (!PyArg_ParseTuple(args, "OOOOii", &src_obj, &kx_obj, &ky_obj, &dst_obj, &replicate, &threads)) return NULL;
+    Py_buffer src, kx, ky, dst;
+    if (get_buffer(src_obj, &src, 0, 2, 4) < 0) return NULL;
+    if (get_buffer(kx_obj, &kx, 0, 1, 4) < 0) { PyBuffer_Release(&src); return NULL; }
+    if (get_buffer(ky_obj, &ky, 0, 1, 4) < 0) { PyBuffer_Release(&src); PyBuffer_Release(&kx); return NULL; }
+    if (get_buffer(dst_obj, &dst, 1, 2, 4) < 0) { PyBuffer_Release(&src); PyBuffer_Release(&kx); PyBuffer_Release(&ky); return NULL; }
+    Py_ssize_t h = src.shape[0], w = src.shape[1];
+    if (dst.shape[0] != h || dst.shape[1] != w) {
+        PyBuffer_Release(&src); PyBuffer_Release(&kx); PyBuffer_Release(&ky); PyBuffer_Release(&dst);
+        PyErr_SetString(PyExc_ValueError, "src and dst must have identical shape");
+        return NULL;
+    }
+    Py_ssize_t kw = kx.shape[0], kh = ky.shape[0];
+    Py_ssize_t rx = kw / 2, ry = kh / 2;
+    float *tmp = (float *)malloc(sizeof(float) * (size_t)(h * w));
+    if (!tmp) {
+        PyBuffer_Release(&src); PyBuffer_Release(&kx); PyBuffer_Release(&ky); PyBuffer_Release(&dst);
+        return PyErr_NoMemory();
+    }
+    const float *in = (const float *)src.buf;
+    const float *kxd = (const float *)kx.buf;
+    const float *kyd = (const float *)ky.buf;
+    float *out = (float *)dst.buf;
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#pragma omp parallel for schedule(static) if (h * w >= 16384)
+#endif
+    for (Py_ssize_t y = 0; y < h; y++) {
+        const float *in_row = in + y * w;
+        float *tmp_row = tmp + y * w;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            double acc = 0.0;
+            for (Py_ssize_t k = 0; k < kw; k++) {
+                Py_ssize_t ix = x + k - rx;
+                ix = replicate ? clamp_idx(ix, w - 1) : reflect101(ix, w);
+                acc += (double)kxd[k] * (double)in_row[ix];
+            }
+            tmp_row[x] = (float)acc;
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (h * w >= 16384)
+#endif
+    for (Py_ssize_t y = 0; y < h; y++) {
+        float *out_row = out + y * w;
+        memset(out_row, 0, sizeof(float) * (size_t)w);
+        for (Py_ssize_t k = 0; k < kh; k++) {
+            float wk = kyd[k];
+            Py_ssize_t iy = y + k - ry;
+            iy = replicate ? clamp_idx(iy, h - 1) : reflect101(iy, h);
+            const float *src_row = tmp + iy * w;
+            for (Py_ssize_t x = 0; x < w; x++) {
+                out_row[x] += wk * src_row[x];
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    free(tmp);
+    PyBuffer_Release(&src); PyBuffer_Release(&kx); PyBuffer_Release(&ky); PyBuffer_Release(&dst);
+    Py_RETURN_NONE;
+}
+
+static PyObject *binarize_open(PyObject *self, PyObject *args) {
+    PyObject *gray_obj, *out_obj;
+    int radius;
+    double c_offset;
+    if (!PyArg_ParseTuple(args, "OOid", &gray_obj, &out_obj, &radius, &c_offset)) return NULL;
+    Py_buffer gray, out;
+    if (get_buffer(gray_obj, &gray, 0, 2, 1) < 0) return NULL;
+    if (get_buffer(out_obj, &out, 1, 2, 1) < 0) { PyBuffer_Release(&gray); return NULL; }
+    Py_ssize_t h = gray.shape[0], w = gray.shape[1];
+    if (out.shape[0] != h || out.shape[1] != w) {
+        PyBuffer_Release(&gray); PyBuffer_Release(&out);
+        PyErr_SetString(PyExc_ValueError, "shape mismatch in binarize_open");
+        return NULL;
+    }
+    Py_ssize_t pw = w + 1;
+    int *integ = (int *)calloc((size_t)((h + 1) * pw), sizeof(int));
+    unsigned char *raw = (unsigned char *)malloc((size_t)(h * w));
+    unsigned char *eroded = (unsigned char *)malloc((size_t)(h * w));
+    if (!integ || !raw || !eroded) {
+        free(integ); free(raw); free(eroded);
+        PyBuffer_Release(&gray); PyBuffer_Release(&out);
+        return PyErr_NoMemory();
+    }
+    const unsigned char *g = (const unsigned char *)gray.buf;
+    unsigned char *dst = (unsigned char *)out.buf;
+    Py_BEGIN_ALLOW_THREADS
+    for (Py_ssize_t y = 0; y < h; y++) {
+        int row_sum = 0;
+        const unsigned char *gr = g + y * w;
+        int *cur = integ + (y + 1) * pw;
+        const int *prev = integ + y * pw;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            row_sum += gr[x];
+            cur[x + 1] = prev[x + 1] + row_sum;
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (h * w >= 16384)
+#endif
+    for (Py_ssize_t y = 0; y < h; y++) {
+        Py_ssize_t y0 = y - radius; if (y0 < 0) y0 = 0;
+        Py_ssize_t y1 = y + radius + 1; if (y1 > h) y1 = h;
+        const int *r0 = integ + y0 * pw;
+        const int *r1 = integ + y1 * pw;
+        const unsigned char *gr = g + y * w;
+        unsigned char *rr = raw + y * w;
+        Py_ssize_t dy = y1 - y0;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            Py_ssize_t x0 = x - radius; if (x0 < 0) x0 = 0;
+            Py_ssize_t x1 = x + radius + 1; if (x1 > w) x1 = w;
+            int sum = r1[x1] - r0[x1] - r1[x0] + r0[x0];
+            double mean = (double)sum / (double)(dy * (x1 - x0));
+            rr[x] = ((double)gr[x] < mean - c_offset) ? 255 : 0;
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (h * w >= 16384)
+#endif
+    for (Py_ssize_t y = 0; y < h; y++) {
+        Py_ssize_t y1 = y + 1 < h ? y + 1 : h - 1;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            Py_ssize_t x1 = x + 1 < w ? x + 1 : w - 1;
+            unsigned char v = raw[y * w + x] & raw[y * w + x1] & raw[y1 * w + x] & raw[y1 * w + x1];
+            eroded[y * w + x] = v;
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (h * w >= 16384)
+#endif
+    for (Py_ssize_t y = 0; y < h; y++) {
+        Py_ssize_t y0 = y > 0 ? y - 1 : 0;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            Py_ssize_t x0 = x > 0 ? x - 1 : 0;
+            dst[y * w + x] = eroded[y * w + x] | eroded[y * w + x0] | eroded[y0 * w + x] | eroded[y0 * w + x0];
+        }
+    }
+    Py_END_ALLOW_THREADS
+    free(integ); free(raw); free(eroded);
+    PyBuffer_Release(&gray); PyBuffer_Release(&out);
+    Py_RETURN_NONE;
+}
+
+static int uf_find(int *parent, int x) {
+    while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    return x;
+}
+
+static int uf_union(int *parent, int a, int b) {
+    a = uf_find(parent, a);
+    b = uf_find(parent, b);
+    if (a < b) {
+        parent[b] = a;
+        return a;
+    }
+    if (b < a) {
+        parent[a] = b;
+        return b;
+    }
+    return a;
+}
+
+static PyObject *connected_glyphs(PyObject *self, PyObject *args) {
+    PyObject *bin_obj;
+    double min_h, max_h;
+    if (!PyArg_ParseTuple(args, "Odd", &bin_obj, &min_h, &max_h)) return NULL;
+    Py_buffer bin;
+    if (get_buffer(bin_obj, &bin, 0, 2, 1) < 0) return NULL;
+    Py_ssize_t h = bin.shape[0], w = bin.shape[1];
+    const unsigned char *b = (const unsigned char *)bin.buf;
+    int *labels = (int *)calloc((size_t)(h * w), sizeof(int));
+    int max_labels = (int)((h * w) / 2 + 4);
+    int *parent = (int *)malloc(sizeof(int) * (size_t)max_labels);
+    if (!labels || !parent) {
+        free(labels); free(parent); PyBuffer_Release(&bin);
+        return PyErr_NoMemory();
+    }
+    int next_label = 1;
+    parent[0] = 0;
+    float *boxes = NULL;
+    Py_ssize_t kept = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (Py_ssize_t y = 0; y < h; y++) {
+        const unsigned char *row = b + y * w;
+        int *lrow = labels + y * w;
+        int *prow = y > 0 ? labels + (y - 1) * w : NULL;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            if (!row[x]) continue;
+            int root = 0;
+            if (x > 0 && lrow[x - 1]) root = lrow[x - 1];
+            if (prow) {
+                if (x > 0 && prow[x - 1]) root = root ? uf_union(parent, root, prow[x - 1]) : prow[x - 1];
+                if (prow[x]) root = root ? uf_union(parent, root, prow[x]) : prow[x];
+                if (x + 1 < w && prow[x + 1]) root = root ? uf_union(parent, root, prow[x + 1]) : prow[x + 1];
+            }
+            if (!root) {
+                root = next_label++;
+                parent[root] = root;
+            }
+            lrow[x] = root;
+        }
+    }
+    int *remap = (int *)calloc((size_t)next_label, sizeof(int));
+    int n_comp = 0;
+    for (int i = 1; i < next_label; i++) {
+        int r = uf_find(parent, i);
+        if (!remap[r]) remap[r] = ++n_comp;
+        remap[i] = remap[r];
+    }
+    int *min_x = (int *)malloc(sizeof(int) * (size_t)(n_comp + 1));
+    int *min_y = (int *)malloc(sizeof(int) * (size_t)(n_comp + 1));
+    int *max_x = (int *)malloc(sizeof(int) * (size_t)(n_comp + 1));
+    int *max_y = (int *)malloc(sizeof(int) * (size_t)(n_comp + 1));
+    int *area = (int *)calloc((size_t)(n_comp + 1), sizeof(int));
+    double *sum_x = (double *)calloc((size_t)(n_comp + 1), sizeof(double));
+    double *sum_y = (double *)calloc((size_t)(n_comp + 1), sizeof(double));
+    for (int i = 1; i <= n_comp; i++) {
+        min_x[i] = (int)w; min_y[i] = (int)h; max_x[i] = 0; max_y[i] = 0;
+    }
+    for (Py_ssize_t y = 0; y < h; y++) {
+        const int *lrow = labels + y * w;
+        for (Py_ssize_t x = 0; x < w; x++) {
+            int lbl = lrow[x];
+            if (!lbl) continue;
+            int id = remap[lbl];
+            if ((int)x < min_x[id]) min_x[id] = (int)x;
+            if ((int)x > max_x[id]) max_x[id] = (int)x;
+            if ((int)y < min_y[id]) min_y[id] = (int)y;
+            if ((int)y > max_y[id]) max_y[id] = (int)y;
+            area[id]++;
+            sum_x[id] += (double)x;
+            sum_y[id] += (double)y;
+        }
+    }
+    boxes = (float *)malloc(sizeof(float) * (size_t)(n_comp * 6 + 6));
+    kept = 0;
+    if (boxes) {
+        for (int i = 1; i <= n_comp; i++) {
+            int a = area[i];
+            if (a <= 0) continue;
+            int bw = max_x[i] - min_x[i] + 1;
+            int bh = max_y[i] - min_y[i] + 1;
+            if ((double)bh < min_h || (double)bh > max_h) continue;
+            if (bw > 12 * bh) continue;
+            if ((double)a < 0.15 * (double)bw * (double)bh) continue;
+            float *dst = boxes + kept * 6;
+            dst[0] = (float)min_x[i];
+            dst[1] = (float)min_y[i];
+            dst[2] = (float)bw;
+            dst[3] = (float)bh;
+            dst[4] = (float)(sum_x[i] / (double)a);
+            dst[5] = (float)(sum_y[i] / (double)a);
+            kept++;
+        }
+    }
+    free(remap); free(min_x); free(min_y); free(max_x); free(max_y); free(area); free(sum_x); free(sum_y);
+    Py_END_ALLOW_THREADS
+    free(labels); free(parent);
+    PyBuffer_Release(&bin);
+    if (!boxes) return PyErr_NoMemory();
+    PyObject *result = PyBytes_FromStringAndSize((const char *)boxes, kept * 6 * (Py_ssize_t)sizeof(float));
+    free(boxes);
+    return result;
+}
+
+static void morph_1d(const float *in, Py_ssize_t n, Py_ssize_t stride, Py_ssize_t ksize, int is_dilate, float *out, int *dq) {
+    Py_ssize_t r_left = ksize / 2;
+    Py_ssize_t r_right = ksize - 1 - r_left;
+    int head = 0, tail = 0;
+    for (Py_ssize_t i = 0; i < r_right && i < n; i++) {
+        float val = in[i * stride];
+        while (tail > head && (is_dilate ? in[dq[tail - 1] * stride] <= val : in[dq[tail - 1] * stride] >= val)) tail--;
+        dq[tail++] = (int)i;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        Py_ssize_t add = i + r_right;
+        if (add < n) {
+            float val = in[add * stride];
+            while (tail > head && (is_dilate ? in[dq[tail - 1] * stride] <= val : in[dq[tail - 1] * stride] >= val)) tail--;
+            dq[tail++] = (int)add;
+        }
+        Py_ssize_t drop = i - r_left;
+        while (tail > head && dq[head] < drop) head++;
+        out[i * stride] = in[dq[head] * stride];
+    }
+}
+
+static PyObject *morph_rect_f32(PyObject *self, PyObject *args) {
+    PyObject *src_obj, *dst_obj;
+    Py_ssize_t kh, kw;
+    int is_dilate, threads;
+    if (!PyArg_ParseTuple(args, "OOnnii", &src_obj, &dst_obj, &kh, &kw, &is_dilate, &threads)) return NULL;
+    Py_buffer src, dst;
+    if (get_buffer(src_obj, &src, 0, 3, 4) < 0) return NULL;
+    if (get_buffer(dst_obj, &dst, 1, 3, 4) < 0) { PyBuffer_Release(&src); return NULL; }
+    Py_ssize_t h = src.shape[0], w = src.shape[1], ch = src.shape[2];
+    if (dst.shape[0] != h || dst.shape[1] != w || dst.shape[2] != ch) {
+        PyBuffer_Release(&src); PyBuffer_Release(&dst);
+        PyErr_SetString(PyExc_ValueError, "shape mismatch in morph_rect_f32");
+        return NULL;
+    }
+    float *tmp = (float *)malloc(sizeof(float) * (size_t)(h * w * ch));
+    if (!tmp) { PyBuffer_Release(&src); PyBuffer_Release(&dst); return PyErr_NoMemory(); }
+    const float *in = (const float *)src.buf;
+    float *out = (float *)dst.buf;
+    Py_ssize_t max_d = h > w ? h : w;
+    Py_BEGIN_ALLOW_THREADS
+#ifdef _OPENMP
+    if (threads > 0) omp_set_num_threads(threads);
+#pragma omp parallel
+#endif
+    {
+        int *dq = (int *)malloc(sizeof(int) * (size_t)(max_d + 2));
+        if (dq) {
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Py_ssize_t y = 0; y < h; y++) {
+                for (Py_ssize_t c = 0; c < ch; c++) {
+                    morph_1d(in + y * w * ch + c, w, ch, kw, is_dilate, tmp + y * w * ch + c, dq);
+                }
+            }
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Py_ssize_t x = 0; x < w; x++) {
+                for (Py_ssize_t c = 0; c < ch; c++) {
+                    morph_1d(tmp + x * ch + c, h, w * ch, kh, is_dilate, out + x * ch + c, dq);
+                }
+            }
+        }
+        free(dq);
+    }
+    Py_END_ALLOW_THREADS
+    free(tmp);
+    PyBuffer_Release(&src); PyBuffer_Release(&dst);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"resize_align", resize_align, METH_VARARGS, NULL},
     {"resize_cubic", resize_cubic, METH_VARARGS, NULL},
@@ -1102,7 +2212,20 @@ static PyMethodDef methods[] = {
     {"iir_columns", iir_columns, METH_VARARGS, NULL},
     {"structure_slope", structure_slope, METH_VARARGS, NULL},
     {"warp", warp, METH_VARARGS, NULL},
+    {"warp_u8", warp_u8, METH_VARARGS, NULL},
     {"crop_normalize", crop_normalize, METH_VARARGS, NULL},
+    {"accumulate_banded", accumulate_banded, METH_VARARGS, NULL},
+    {"solve_banded_spd", solve_banded_spd, METH_VARARGS, NULL},
+    {"edt_nearest", edt_nearest, METH_VARARGS, NULL},
+    {"resize_rgb", resize_rgb, METH_VARARGS, NULL},
+    {"resize_f32", resize_f32, METH_VARARGS, NULL},
+    {"remap_f32", remap_f32, METH_VARARGS, NULL},
+    {"refiner_prep", refiner_prep, METH_VARARGS, NULL},
+    {"refiner_compose", refiner_compose, METH_VARARGS, NULL},
+    {"sep_conv_2d", sep_conv_2d, METH_VARARGS, NULL},
+    {"binarize_open", binarize_open, METH_VARARGS, NULL},
+    {"connected_glyphs", connected_glyphs, METH_VARARGS, NULL},
+    {"morph_rect_f32", morph_rect_f32, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 

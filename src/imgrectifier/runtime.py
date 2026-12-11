@@ -1,7 +1,5 @@
 import json
-import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +11,9 @@ try:
     import onnxruntime as ort
 except ImportError as error:
     raise ImportError("imgrectifier needs onnxruntime (CPU) or onnxruntime-gpu (CUDA): pip install imgrectifier[cpu] or imgrectifier[gpu]") from error
+
+if hasattr(ort, "set_default_logger_severity"):
+    ort.set_default_logger_severity(3)
 
 _shared_allocator = {"registered": False}
 _allocator_lock = threading.Lock()
@@ -68,14 +69,7 @@ class ModelRunner:
         self.tf32 = tf32
         self.sessions = {}
         self.lock = threading.Lock()
-        self.logical_cpus, physical_cores = cpu_resources()
-        if low_memory:
-            self.cpu_workers = 1
-        elif self.device == "cpu":
-            self.cpu_workers = max(1, min(4, physical_cores // 4))
-        else:
-            self.cpu_workers = int(os.environ.get("IMGRECTIFIER_GPU_WORKERS", "4"))
-        self.pool = ThreadPoolExecutor(self.cpu_workers) if self.cpu_workers > 1 else None
+        self.logical_cpus, self.physical_cores = cpu_resources()
 
     def files(self):
         models = self.config["models"]
@@ -93,16 +87,15 @@ class ModelRunner:
 
     def session_options(self):
         options = ort.SessionOptions()
-        concurrent = self.device == "cpu" and self.cpu_workers > 1
-        options.graph_optimization_level = (ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED if concurrent
-                                            else ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         options.log_severity_level = 3
-        options.add_session_config_entry("session.intra_op.allow_spinning", "1" if concurrent else "0")
+        options.inter_op_num_threads = 1
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         options.add_session_config_entry("session.inter_op.allow_spinning", "0")
         if self.threads:
             options.intra_op_num_threads = self.threads
         elif self.device == "cpu":
-            options.intra_op_num_threads = max(1, self.logical_cpus // self.cpu_workers)
+            options.intra_op_num_threads = max(1, min(16, self.physical_cores))
         else:
             options.intra_op_num_threads = 2
         if self.low_memory:
@@ -115,10 +108,18 @@ class ModelRunner:
     def providers(self):
         if self.device != "cuda":
             return ["CPUExecutionProvider"]
-        cuda = {"device_id": self.gpu_id, "use_tf32": int(self.tf32), "cudnn_conv_algo_search": "EXHAUSTIVE"}
+        cuda = {
+            "device_id": self.gpu_id,
+            "use_tf32": int(self.tf32),
+            "cudnn_conv_algo_search": "EXHAUSTIVE",
+            "do_copy_in_default_stream": 1,
+        }
         if self.low_memory:
-            cuda.update({"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_use_max_workspace": 0,
-                         "cudnn_conv_algo_search": "HEURISTIC"})
+            cuda.update({
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_use_max_workspace": 0,
+                "cudnn_conv_algo_search": "HEURISTIC",
+            })
         return [("CUDAExecutionProvider", cuda), "CPUExecutionProvider"]
 
     def session(self, name):
@@ -145,46 +146,23 @@ class ModelRunner:
         if batch.ndim == 3:
             batch = batch[None]
         session = self.session(name)
-        if len(batch) == 1:
-            return session.run(None, {"image": batch})
-        if self.pool is not None:
-            parts = list(self.pool.map(lambda index: session.run(None, {"image": batch[index:index + 1]}), range(len(batch))))
-        else:
-            parts = [session.run(None, {"image": batch[index:index + 1]}) for index in range(len(batch))]
+        input_name = session.get_inputs()[0].name
+        if len(batch) == 1 or self.device == "cuda":
+            return session.run(None, {input_name: batch})
+        parts = [session.run(None, {input_name: batch[index:index + 1]}) for index in range(len(batch))]
         return [np.concatenate([part[output] for part in parts]) for output in range(len(parts[0]))]
 
+    def run_feed(self, name, feed):
+        return self.session(name).run(None, feed)
+
     def run_feeds(self, jobs):
-        runs = [(self.session(name), feed) for name, feed in jobs]
-        if self.pool is not None and len(runs) > 1:
-            return list(self.pool.map(lambda job: job[0].run(None, job[1]), runs))
-        return [session.run(None, feed) for session, feed in runs]
-
-    def mesh(self, name, batch):
-        aspect, mesh = self.run(name, batch)
-        return aspect, mesh
-
-    def mesh_many(self, jobs):
-        singles = []
-        for job, (name, batch) in enumerate(jobs):
-            batch = np.ascontiguousarray(batch, dtype=np.float32)
-            batch = batch[None] if batch.ndim == 3 else batch
-            singles += [(job, name, batch[index:index + 1]) for index in range(len(batch))]
-        sessions = {name: self.session(name) for _, name, _ in singles}
-
-        def execute(single):
-            return sessions[single[1]].run(None, {"image": single[2]})
-
-        outputs = list(self.pool.map(execute, singles)) if self.pool is not None else [execute(single) for single in singles]
-        results = []
-        for job in range(len(jobs)):
-            parts = [output for (owner, _, _), output in zip(singles, outputs) if owner == job]
-            results.append(tuple(np.concatenate([part[index] for part in parts]) for index in range(len(parts[0]))))
-        return results
+        return [self.session(name).run(None, feed) for name, feed in jobs]
 
     def warmup(self, names=None):
-        dummy = np.zeros((1, 3, 448, 448), np.float32)
         for name in names or self.files():
-            if name.startswith("refiner"):
-                self.run_feeds([(name, {"rectified": dummy, "flow": np.zeros((1, 2, 448, 448), np.float32)})])
-            else:
-                self.run(name, dummy)
+            session = self.session(name)
+            feed = {}
+            for inp in session.get_inputs():
+                shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in inp.shape]
+                feed[inp.name] = np.zeros(shape, dtype=np.float32)
+            session.run(None, feed)

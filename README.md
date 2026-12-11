@@ -4,13 +4,13 @@ imgrectifier is a Python library for flattening photos of documents. It finds th
 straightens the text lines and turns the page upright, so the output looks like a scan. Inference runs on
 [onnxruntime](https://onnxruntime.ai) with a small native extension for the image work, on CPU or GPU.
 
-Try it in the browser: https://pstwh.github.io/imgrectifier-web/
+Try it in the browser: https://pstwh.github.io/imgrectifier-web/ (the browser demo runs version 0.1.0)
 
-This is version 0.1.0. The plan is to keep improving the models and the pipeline release after release, chasing a flawless
+This is version 0.2.0. The plan is to keep improving the models and the pipeline release after release, chasing a flawless
 result on every photo, while it keeps running well on a plain CPU.
 
-0.1.0 has the same pipeline and models as 0.0.1. Only the place the models are downloaded from changed: they moved out of the git
-repository into the GitHub release, so the repository stays small.
+Compared to 0.1.0, this release runs about 3x faster on CPU, needs 4 models (65 MB) instead of 10 (145 MB), flattens the DocUNet
+benchmark with less distortion, leaves flat scans and already cropped pages untouched, and no longer depends on OpenCV.
 
 ## Installation
 
@@ -26,7 +26,7 @@ For cuda (CUDA and cuDNN come as pip wheels, only the NVIDIA driver is needed)
 pip install "imgrectifier[gpu]"
 ```
 
-The models (about 145 MB) are downloaded on first use from the GitHub release of this version, checked against the sha256 in
+The models (about 65 MB) are downloaded on first use from the GitHub release of this version, checked against the sha256 in
 [`manifest.json`](src/imgrectifier/models/manifest.json) and cached in `~/.cache/imgrectifier`. A clone works the same way:
 
 ```bash
@@ -35,8 +35,8 @@ cd imgrectifier
 pip install -e ".[cpu]"
 ```
 
-A C compiler is optional: when the native extension cannot be built, imgrectifier falls back to OpenCV and NumPy and gives the same
-output, only slower.
+A C compiler is optional: when the native extension cannot be built, imgrectifier runs the same algorithms in NumPy and gives
+exactly the same output, about 6x slower. OpenCV and SciPy are not needed.
 
 ## Usage
 
@@ -125,7 +125,7 @@ by side.
 ### Example
 
 The detected page and its mesh, drawn the same way as the demo, next to the rectified page. These come from
-`imgrectifier examples/1.jpg examples/2.jpg` with the default settings.
+`imgrectifier examples/1.jpg examples/2.jpg` with the default settings on CPU.
 
 <table>
     <thead>
@@ -150,27 +150,26 @@ The detected page and its mesh, drawn the same way as the demo, next to the rect
 
 | stage | model |
 |---|---|
-| page localization | `localizer.onnx`, 4 rotations |
-| mesh rectification | `rectifier.onnx` (EfficientNet B0) + `rectifier_member0.onnx` (B2), 4 rotations each |
-| hard crops | `fallback.onnx` and `fallback_middle.onnx` when the coverage gate rejects the main mesh, `elongated.onnx` for long thin pages |
-| refinement | `refiner0.onnx` + `refiner1.onnx`, 3 iterations on the rectified page |
-| page aspect | geometric estimate from the mesh, `global.onnx` when that fails |
+| flat page check | border and glyph analysis that leaves flat scans and already cropped pages untouched |
+| page localization and coarse mesh | `stage1.onnx` (EfficientNet B2, 17x17 mesh, zooms in on small documents) |
+| iterative mesh refinement | `refiner.onnx` (EfficientNet B2, up to 3 iterations on the rectified page) |
+| surface fields | `physnet.onnx` (EfficientNet B0: text direction, stretch, creases, paper and occlusion masks on the rectified page) |
+| surface solver | least-squares fit of a 29x29 mesh to those fields, with the page border snapped to the paper edge |
 | text straightening | glyph, line and texture analysis on the rectified page (no model) |
 | orientation | `orientation.onnx` on the page and four corner crops |
 
-All models are stored in half precision. Every model runs on single images with fixed shapes, so CPU and GPU results are
-reproducible run to run.
+All models store their weights in half precision, about 65 MB in total.
 
 ## Speed
 
 Average over 24 real phone photos at the default output size (1280 px), models already loaded:
 
-| device | `rectify` | `rectify_many` | `rectify(..., text_straightening=False)` |
-|---|---|---|---|
-| RTX 3090 | 373 ms | 240 ms | 203 ms |
-| Ryzen 9 5950X (16 cores) | 1.83 s | 1.72 s | 1.66 s |
+| device | `rectify` | `rectify_many` | `rectify(..., text_straightening=False)` | clean flat document |
+|---|---|---|---|---|
+| RTX 3090 | 163 ms | 144 ms | 135 ms | 33 ms |
+| Ryzen 9 5950X (16 cores) | 561 ms | 537 ms | 537 ms | 123 ms |
 
-The first call also loads the models: about 3 s on CPU and 5 s on CUDA.
+The first call also loads the models: about 1.0 s on CPU and 3.4 s on CUDA.
 
 ## Models
 
@@ -192,13 +191,15 @@ To ship a new model set, copy it in and rewrite the manifest, then commit, tag a
 manifest (by default `v<package version>`):
 
 ```bash
-python scripts/update_models.py --source path/to/new/models --version 0.2.0
-gh release create v0.2.0 src/imgrectifier/models/*.onnx
+python scripts/update_models.py --source path/to/new/models --version 0.3.0
+gh release create v0.3.0 src/imgrectifier/models/*.onnx
 ```
 
 ## Tests
 
 ```bash
-pip install -e ".[cpu]" pytest pillow
+pip install -e ".[cpu]" pytest
 pytest
 ```
+
+`tests/test_fallback.py` checks that the NumPy fallback gives bit-identical results to the native extension.

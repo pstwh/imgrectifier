@@ -1,19 +1,117 @@
-import cv2
 import numpy as np
+
+from .imaging import _native
+
+
+def _binarize_numpy(gray, radius=15, c_offset=15.0):
+    h, w = gray.shape
+    integ = np.pad(gray.astype(np.int64).cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
+    ys = np.arange(h)
+    xs = np.arange(w)
+    y0 = np.maximum(ys - radius, 0)
+    y1 = np.minimum(ys + radius + 1, h)
+    x0 = np.maximum(xs - radius, 0)
+    x1 = np.minimum(xs + radius + 1, w)
+    sums = integ[y1[:, None], x1[None, :]] - integ[y0[:, None], x1[None, :]] - integ[y1[:, None], x0[None, :]] + integ[y0[:, None], x0[None, :]]
+    counts = (y1 - y0)[:, None] * (x1 - x0)[None, :]
+    raw = (gray.astype(np.float64) < (sums / counts) - c_offset)
+    p1 = np.pad(raw, ((0, 1), (0, 1)), mode="edge")
+    eroded = p1[:h, :w] & p1[:h, 1:w + 1] & p1[1:h + 1, :w] & p1[1:h + 1, 1:w + 1]
+    p2 = np.pad(eroded, ((1, 0), (1, 0)), mode="edge")
+    opened = p2[1:h + 1, 1:w + 1] | p2[1:h + 1, :w] | p2[:h, 1:w + 1] | p2[:h, :w]
+    return np.where(opened, np.uint8(255), np.uint8(0))
 
 
 def binarize(gray):
-    binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15)
-    return cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    gray = np.ascontiguousarray(gray, dtype=np.uint8)
+    if _native is not None:
+        out = np.empty_like(gray)
+        _native.binarize_open(gray, out, 15, 15.0)
+        return out
+    return _binarize_numpy(gray)
+
+
+def _glyphs_numpy(binary, min_h, max_h):
+    h, w = binary.shape
+    fg = binary > 0
+    labels = np.zeros((h, w), dtype=np.int32)
+    parent = [0]
+    next_lbl = 1
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra < rb:
+            parent[rb] = ra
+            return ra
+        if rb < ra:
+            parent[ra] = rb
+            return rb
+        return ra
+
+    ys_fg, xs_fg = np.nonzero(fg)
+    for y, x in zip(ys_fg.tolist(), xs_fg.tolist()):
+        root = 0
+        if x > 0 and labels[y, x - 1]:
+            root = int(labels[y, x - 1])
+        if y > 0:
+            if x > 0 and labels[y - 1, x - 1]:
+                nb = int(labels[y - 1, x - 1])
+                root = union(root, nb) if root else nb
+            if labels[y - 1, x]:
+                nb = int(labels[y - 1, x])
+                root = union(root, nb) if root else nb
+            if x + 1 < w and labels[y - 1, x + 1]:
+                nb = int(labels[y - 1, x + 1])
+                root = union(root, nb) if root else nb
+        if not root:
+            root = next_lbl
+            parent.append(root)
+            next_lbl += 1
+        labels[y, x] = root
+
+    if next_lbl == 1:
+        return np.empty((0, 6), dtype=np.float32)
+    roots = np.array([find(i) for i in range(next_lbl)], dtype=np.int32)
+    lbl_fg = roots[labels[ys_fg, xs_fg]]
+    uniq, inv = np.unique(lbl_fg, return_inverse=True)
+    n_c = len(uniq)
+    area = np.bincount(inv, minlength=n_c)
+    min_x = np.full(n_c, w, dtype=np.int32)
+    max_x = np.zeros(n_c, dtype=np.int32)
+    min_y = np.full(n_c, h, dtype=np.int32)
+    max_y = np.zeros(n_c, dtype=np.int32)
+    np.minimum.at(min_x, inv, xs_fg)
+    np.maximum.at(max_x, inv, xs_fg)
+    np.minimum.at(min_y, inv, ys_fg)
+    np.maximum.at(max_y, inv, ys_fg)
+    sum_x = np.bincount(inv, weights=xs_fg.astype(np.float64), minlength=n_c)
+    sum_y = np.bincount(inv, weights=ys_fg.astype(np.float64), minlength=n_c)
+    bw = max_x - min_x + 1
+    bh = max_y - min_y + 1
+    keep = (min_h <= bh) & (bh <= max_h) & ~(bw > 12 * bh) & ~(area < 0.15 * bw * bh)
+    if not keep.any():
+        return np.empty((0, 6), dtype=np.float32)
+    cx = sum_x[keep] / area[keep]
+    cy = sum_y[keep] / area[keep]
+    return np.column_stack([min_x[keep], min_y[keep], bw[keep], bh[keep], cx, cy]).astype(np.float32)
 
 
 def glyphs(binary):
     height = binary.shape[0]
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    x, y, w, h, area = (stats[1:, column] for column in range(5))
-    keep = (max(2.0, height / 400) <= h) & (h <= height / 18) & ~(w > 12 * h) & ~(area < 0.15 * w * h)
-    boxes = np.column_stack([x, y, w, h, centroids[1:, 0], centroids[1:, 1]])[keep]
-    return boxes.astype(np.float32).reshape(-1, 6)
+    min_h = max(2.0, height / 400.0)
+    max_h = height / 18.0
+    if _native is not None:
+        raw = _native.connected_glyphs(np.ascontiguousarray(binary, dtype=np.uint8), float(min_h), float(max_h))
+        if not raw:
+            return np.empty((0, 6), dtype=np.float32)
+        return np.frombuffer(raw, dtype=np.float32).reshape(-1, 6).copy()
+    return _glyphs_numpy(binary, min_h, max_h)
 
 
 def scalar_searchsorted(array, keys, side):
@@ -84,4 +182,3 @@ def text_lines(binary, glyph_boxes, min_glyphs=5):
         if len(chain) >= min_glyphs:
             lines.append(boxes[chain])
     return lines
-

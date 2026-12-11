@@ -4,9 +4,8 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
-
 from . import __version__
+from .imaging import save_image
 from .models import model_version
 from .pipeline import Rectifier
 
@@ -73,8 +72,7 @@ def main(argv=None):
                                      color_correction=args.color, orientation_fix=not args.no_orientation)
     for path, result in zip(paths, results):
         target = target_for(path, args.output, many)
-        parameters = [cv2.IMWRITE_JPEG_QUALITY, args.quality] if target.suffix.lower() in (".jpg", ".jpeg") else []
-        cv2.imwrite(str(target), cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR), parameters)
+        save_image(result.image, target, quality=args.quality)
         if args.info:
             print(json.dumps({"input": str(path), "output": str(target), **result.info}))
         else:

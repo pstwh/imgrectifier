@@ -1,9 +1,8 @@
-import cv2
 import numpy as np
 
-from .blur import gaussian, gaussian_many
+from .blur import gaussian, gaussian_many, sobel_xy
 from .glyphs import binarize, glyphs, text_lines
-from .imaging import THREADS, _native, quantiles, resize_field, warp
+from .imaging import THREADS, _native, quantiles, remap_2d, resize_field, warp
 
 MIN_LINES = 6
 MAX_ROTATION_DEG = 4.0
@@ -23,17 +22,18 @@ def rectified_gray(image, flow, size):
 
 
 def sample_flow(flow, source_x, source_y):
-    height, width = flow.shape[-2:]
     map_x = np.ascontiguousarray(source_x, dtype=np.float32)
     map_y = np.ascontiguousarray(source_y, dtype=np.float32)
-    return np.stack([cv2.remap(np.ascontiguousarray(channel), map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                     for channel in flow]).astype(np.float32)
+    return np.stack([remap_2d(channel, map_x, map_y) for channel in flow]).astype(np.float32)
 
 
-def line_samples(gray):
-    binary = binarize(gray)
+def line_samples(gray, binary=None, boxes=None):
+    if binary is None:
+        binary = binarize(gray)
+    if boxes is None:
+        boxes = glyphs(binary)
     samples = []
-    for members in text_lines(binary, glyphs(binary)):
+    for members in text_lines(binary, boxes):
         xs = members[:, 4]
         ys = members[:, 1] + members[:, 3]
         scale = float(np.median(members[:, 3]))
@@ -52,8 +52,8 @@ def weighted_median(values, weights):
     return float(values[order][np.searchsorted(cumulative, 0.5)])
 
 
-def glyph_correction(gray):
-    samples = line_samples(gray)
+def glyph_correction(gray, binary=None, boxes=None):
+    samples = line_samples(gray, binary, boxes)
     if len(samples) < MIN_LINES:
         return None
     angles = np.array([s[3] for s in samples])
@@ -78,7 +78,7 @@ def glyph_correction(gray):
         scales.append(scale)
     sigma = 3.0 * float(np.median(scales))
     blurred_shift, blurred_mass = gaussian_many([shift, mass], sigma)
-    peak = cv2.GaussianBlur(np.pad(np.ones((1, 1), np.float32), int(3 * sigma)), (0, 0), sigma).max()
+    peak = 1.0 / (2.0 * np.pi * sigma * sigma)
     confidence = np.clip(blurred_mass / max(peak * 2.0, 1e-9), 0.0, 1.0)
     return blurred_shift / np.maximum(blurred_mass, 1e-6) * confidence
 
@@ -99,13 +99,14 @@ def ink_density(gray):
     return ink / max(float(quantiles(ink, [0.995])[0]), 1e-3)
 
 
-def glyph_height(gray):
-    boxes = glyphs(binarize(gray))
+def glyph_height(gray, boxes=None):
+    if boxes is None:
+        boxes = glyphs(binarize(gray))
     return float(np.median(boxes[:, 3])) if len(boxes) >= 30 else None
 
 
-def line_spacing(ink, gray):
-    letter = glyph_height(gray)
+def line_spacing(ink, gray, boxes=None):
+    letter = glyph_height(gray, boxes)
     if letter is None:
         return None
     height, width = ink.shape
@@ -127,24 +128,40 @@ def line_spacing(ink, gray):
     return 1.0 / frequencies[valid][int(np.argmax(spectrum[valid]))]
 
 
-def slope_field(gray):
+def slope_field(gray, boxes=None):
     ink = ink_density(gray)
-    spacing = line_spacing(ink, gray)
+    spacing = line_spacing(ink, gray, boxes)
     if spacing is None:
         return None
     smooth = gaussian(ink, max(1.0, 0.35 * spacing))
-    gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
+    gx, gy = sobel_xy(smooth)
     jxx, jyy, jxy, density = gaussian_many([gx * gx, gy * gy, gx * gy, ink], 2.5 * spacing)
     if _native is not None:
         slope, weight = np.empty_like(jxx), np.empty_like(jxx)
         _native.structure_slope(jxx, jyy, jxy, density, slope, weight, MIN_COHERENCE, float(MAX_SLOPE), 0.05, THREADS)
         return slope, weight, spacing
+    slope, weight = structure_slope_numpy(jxx, jyy, jxy, density, MIN_COHERENCE, MAX_SLOPE, 0.05)
+    return slope, weight, spacing
+
+
+def structure_slope_numpy(jxx, jyy, jxy, density, min_coherence, max_slope, min_density):
+    jxx, jyy, jxy, density = (np.asarray(array, np.float32) for array in (jxx, jyy, jxy, density))
     trace = jxx + jyy
-    coherence = ((jyy - jxx) ** 2 + 4 * jxy ** 2) / np.maximum(trace ** 2, 1e-12)
-    slope = -np.tan(0.5 * np.arctan2(2 * jxy, jyy - jxx))
-    confidence = (coherence > MIN_COHERENCE) & (np.abs(slope) < MAX_SLOPE) & (density > 0.05) & (jyy > jxx)
-    return slope.astype(np.float32), (confidence * coherence).astype(np.float32), spacing
+    difference = jyy - jxx
+    denominator = trace * trace
+    denominator = np.where(denominator < np.float32(1e-12), np.float32(1e-12), denominator)
+    twice = np.float32(2.0) * jxy
+    coherence = (difference * difference + np.float32(4.0) * jxy * jxy) / denominator
+    wide_difference, wide_twice = difference.astype(np.float64), twice.astype(np.float64)
+    radius = np.sqrt(wide_difference * wide_difference + wide_twice * wide_twice)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        positive = (-wide_twice / (wide_difference + radius)).astype(np.float32)
+        tilted = ((wide_difference - radius) / wide_twice).astype(np.float32)
+    level = -np.tan(np.float32(0.5) * np.arctan2(twice, difference))
+    slope = np.where(difference > 0, positive, np.where(twice != 0, tilted, level)).astype(np.float32)
+    confident = ((coherence > np.float32(min_coherence)) & (np.abs(slope) < np.float32(max_slope))
+                 & (density > np.float32(min_density)) & (jyy > jxx))
+    return slope, np.where(confident, coherence, np.float32(0.0)).astype(np.float32)
 
 
 def texture_correction(estimate):
@@ -182,8 +199,8 @@ def dominant_angle(estimate):
     return median
 
 
-def glyph_angle(gray):
-    samples = line_samples(gray)
+def glyph_angle(gray, binary=None, boxes=None):
+    samples = line_samples(gray, binary, boxes)
     if len(samples) < MIN_LINES:
         return None
     return weighted_median(np.array([s[3] for s in samples]), np.array([s[4] for s in samples]))
@@ -198,21 +215,21 @@ def shear_flow(flow, angle, work_size):
     return sample_flow(flow, np.broadcast_to((xs + 1) / 2 * (width - 1), (height, width)), (source_y + 1) / 2 * (height - 1))
 
 
-def deskew(image, flow, work_size, gray=None, estimate=None):
+def deskew(image, flow, work_size, gray=None, estimate=None, binary=None, boxes=None):
     gray = rectified_gray(image, flow, work_size) if gray is None else gray
-    estimate = slope_field(gray) if estimate is None else estimate
+    estimate = slope_field(gray, boxes) if estimate is None else estimate
     angle = dominant_angle(estimate)
-    if angle is None:
+    if angle is None or abs(angle) < 0.15:
         return flow, None
-    other = glyph_angle(gray)
+    other = glyph_angle(gray, binary, boxes)
     if other is not None and abs(other - angle) > 2.0:
         return flow, None
     return shear_flow(flow, angle, work_size), {"angle": round(angle, 2)}
 
 
-def straighten_texture(image, flow, work_size, gray=None, estimate=None):
+def straighten_texture(image, flow, work_size, gray=None, estimate=None, boxes=None):
     gray = rectified_gray(image, flow, work_size) if gray is None else gray
-    estimate = slope_field(gray) if estimate is None else estimate
+    estimate = slope_field(gray, boxes) if estimate is None else estimate
     correction = texture_correction(estimate)
     if correction is None:
         return flow, None
@@ -220,9 +237,9 @@ def straighten_texture(image, flow, work_size, gray=None, estimate=None):
     return shift_flow(flow, field), {"spacing": round(float(spacing), 2), "max_shift": round(float(np.abs(field).max()), 2)}
 
 
-def straighten_glyphs(image, flow, work_size):
-    gray = rectified_gray(image, flow, work_size)
-    field = glyph_correction(gray)
+def straighten_glyphs(image, flow, work_size, gray=None, binary=None, boxes=None):
+    gray = rectified_gray(image, flow, work_size) if gray is None else gray
+    field = glyph_correction(gray, binary, boxes)
     if field is None:
         return flow, None
     return shift_flow(flow, field), {"max_shift": round(float(np.abs(field).max()), 2)}
@@ -231,18 +248,25 @@ def straighten_glyphs(image, flow, work_size):
 def straighten(image, flow, work_size, deskew_text=True, mode="both"):
     info = {}
     gray = rectified_gray(image, flow, work_size)
-    estimate = slope_field(gray)
+    binary = binarize(gray)
+    boxes = glyphs(binary)
+    estimate = slope_field(gray, boxes)
     if deskew_text:
-        flow, deskew_info = deskew(image, flow, work_size, gray, estimate)
+        flow, deskew_info = deskew(image, flow, work_size, gray, estimate, binary, boxes)
         if deskew_info is not None:
             info["deskew"] = deskew_info
-            gray, estimate = None, None
+            gray, estimate, binary, boxes = None, None, None, None
     if mode in ("texture", "both"):
-        flow, texture_info = straighten_texture(image, flow, work_size, gray, estimate)
+        if gray is None:
+            gray = rectified_gray(image, flow, work_size)
+            binary = binarize(gray)
+            boxes = glyphs(binary)
+        flow, texture_info = straighten_texture(image, flow, work_size, gray, estimate, boxes)
         if texture_info is not None:
             info["texture"] = texture_info
+            gray, binary, boxes = None, None, None
     if mode in ("glyph", "both"):
-        flow, glyph_info = straighten_glyphs(image, flow, work_size)
+        flow, glyph_info = straighten_glyphs(image, flow, work_size, gray, binary, boxes)
         if glyph_info is not None:
             info["glyph"] = glyph_info
     return flow, info
