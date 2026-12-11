@@ -4,7 +4,7 @@ imgrectifier is a Python library for flattening photos of documents. It finds th
 straightens the text lines and turns the page upright, so the output looks like a scan. Inference runs on
 [onnxruntime](https://onnxruntime.ai) with a small native extension for the image work, on CPU or GPU.
 
-Try it in the browser: https://pstwh.github.io/imgrectifier-web/ (the browser demo runs version 0.1.0)
+Try it in the browser: https://pstwh.github.io/imgrectifier-web/ (the browser demo runs version 0.2.0 too)
 
 This is version 0.2.0. The plan is to keep improving the models and the pipeline release after release, chasing a flawless
 result on every photo, while it keeps running well on a plain CPU.
