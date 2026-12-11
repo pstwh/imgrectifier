@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 
 from .blur import gaussian, gaussian_many, sobel_xy
@@ -10,6 +12,7 @@ MAX_SHIFT_SCALES = 1.5
 AGREEMENT_DEG = 1.5
 MAX_SLOPE = np.tan(np.radians(10.0))
 MIN_COHERENCE = 0.35
+VERTICAL_LEVEL = np.float32(-math.tan(float(np.float32(math.pi)) * 0.5))
 VERTICAL_SMOOTHING = 1.0
 MIN_TEXT_WEIGHT = 0.12
 DESKEW_MIN_WEIGHT = 0.08
@@ -157,7 +160,9 @@ def structure_slope_numpy(jxx, jyy, jxy, density, min_coherence, max_slope, min_
     with np.errstate(divide="ignore", invalid="ignore"):
         positive = (-wide_twice / (wide_difference + radius)).astype(np.float32)
         tilted = ((wide_difference - radius) / wide_twice).astype(np.float32)
-    level = -np.tan(np.float32(0.5) * np.arctan2(twice, difference))
+    straight = (difference == 0) & ~np.signbit(difference)
+    level = np.where(straight, np.copysign(np.float32(0.0), -twice), np.copysign(VERTICAL_LEVEL, twice))
+    level = np.where(np.isnan(difference), np.float32(np.nan), level)
     slope = np.where(difference > 0, positive, np.where(twice != 0, tilted, level)).astype(np.float32)
     confident = ((coherence > np.float32(min_coherence)) & (np.abs(slope) < np.float32(max_slope))
                  & (density > np.float32(min_density)) & (jyy > jxx))

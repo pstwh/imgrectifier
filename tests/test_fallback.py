@@ -76,6 +76,8 @@ def test_structure_slope(rng):
     jxx, jyy = (np.abs(rng.normal(size=4096)).astype(np.float32) for _ in range(2))
     jxy = rng.normal(size=4096).astype(np.float32)
     jxy[::7], jxx[::11] = 0, jyy[::11]
+    jxy[::13] = -0.0
+    jxx[5::17] = jyy[5::17] + 1
     density = rng.uniform(0, 0.1, 4096).astype(np.float32)
     slope, weight = np.empty_like(jxx), np.empty_like(jxx)
     NATIVE.structure_slope(jxx, jyy, jxy, density, slope, weight, text.MIN_COHERENCE, float(text.MAX_SLOPE), 0.05, 1)
