@@ -38,10 +38,8 @@ def main():
     parser = argparse.ArgumentParser(description="Copy a new model set into the package and rewrite models/manifest.json")
     parser.add_argument("--source", type=Path, default=None, help="folder with pipeline.json and the onnx files (default: keep the current files)")
     parser.add_argument("--version", required=True, help="model set version, e.g. 0.0.2")
-    parser.add_argument("--ref", default=None, help="git ref the files are downloaded from (default: v<package version>)")
-    parser.add_argument("--sources", type=Path, default=None, help="optional JSON mapping file names to their training checkpoints")
+    parser.add_argument("--release", default=None, help="GitHub release the files are attached to (default: v<package version>)")
     args = parser.parse_args()
-    previous = json.loads((MODELS / "manifest.json").read_text()) if (MODELS / "manifest.json").exists() else {"files": {}}
     if args.source is not None:
         pipeline = json.loads((args.source / "pipeline.json").read_text())
         for stale in MODELS.glob("*.onnx"):
@@ -50,25 +48,21 @@ def main():
         for name in referenced_models(pipeline):
             shutil.copyfile(args.source / name, MODELS / name)
     pipeline = json.loads((MODELS / "pipeline.json").read_text())
-    sources = json.loads(args.sources.read_text()) if args.sources else {}
     files = {}
     for name in referenced_models(pipeline):
         path = MODELS / name
-        entry = {"sha256": file_sha256(path), "bytes": path.stat().st_size}
-        source = sources.get(name) or previous["files"].get(name, {}).get("source")
-        if source:
-            entry["source"] = source
-        files[name] = entry
+        files[name] = {"sha256": file_sha256(path), "bytes": path.stat().st_size}
     manifest = {
         "version": args.version,
         "repository": REPOSITORY,
-        "ref": args.ref or f"v{package_version()}",
-        "path": "src/imgrectifier/models",
+        "release": args.release or f"v{package_version()}",
         "files": files,
     }
     (MODELS / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     total = sum(entry["bytes"] for entry in files.values())
-    print(f"{len(files)} models, {total / 1e6:.1f} MB, version {manifest['version']}, ref {manifest['ref']}")
+    print(f"{len(files)} models, {total / 1e6:.1f} MB, version {manifest['version']}, release {manifest['release']}")
+    assets = " ".join(f"src/imgrectifier/models/{name}" for name in files)
+    print(f"upload them with: gh release create {manifest['release']} {assets}")
 
 
 if __name__ == "__main__":

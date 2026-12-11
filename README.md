@@ -6,8 +6,11 @@ straightens the text lines and turns the page upright, so the output looks like 
 
 Try it in the browser: https://pstwh.github.io/imgrectifier-web/
 
-This is version 0.0.1, the first release. The plan is to keep improving the models and the pipeline release after release,
-chasing a flawless result on every photo, while it keeps running well on a plain CPU.
+This is version 0.1.0. The plan is to keep improving the models and the pipeline release after release, chasing a flawless
+result on every photo, while it keeps running well on a plain CPU.
+
+0.1.0 has the same pipeline and models as 0.0.1. Only the place the models are downloaded from changed: they moved out of the git
+repository into the GitHub release, so the repository stays small.
 
 ## Installation
 
@@ -23,9 +26,8 @@ For cuda (CUDA and cuDNN come as pip wheels, only the NVIDIA driver is needed)
 pip install "imgrectifier[gpu]"
 ```
 
-The models (about 145 MB) are downloaded on first use from this repository, checked against the sha256 in
-[`manifest.json`](src/imgrectifier/models/manifest.json) and cached in `~/.cache/imgrectifier`. From a clone of this repository
-the bundled files are used directly:
+The models (about 145 MB) are downloaded on first use from the GitHub release of this version, checked against the sha256 in
+[`manifest.json`](src/imgrectifier/models/manifest.json) and cached in `~/.cache/imgrectifier`. A clone works the same way:
 
 ```bash
 git clone https://github.com/pstwh/imgrectifier
@@ -172,8 +174,9 @@ The first call also loads the models: about 3 s on CPU and 5 s on CUDA.
 
 ## Models
 
-The models live in [`src/imgrectifier/models`](src/imgrectifier/models) as regular git files, together with `pipeline.json`
-(the pipeline settings) and `manifest.json` (model set version, sha256, size and the git ref they are downloaded from).
+The model files are attached to the [GitHub release](https://github.com/pstwh/imgrectifier/releases) of each version, so the
+repository stays small. [`src/imgrectifier/models`](src/imgrectifier/models) holds `pipeline.json` (the pipeline settings) and
+`manifest.json` (model set version, release, sha256 and size of each file).
 
 ```bash
 python -m imgrectifier.manage show      # manifest
@@ -185,11 +188,12 @@ python -m imgrectifier.manage download  # fill the cache ahead of time
 `IMGRECTIFIER_MODELS_DIR` points the library at a folder of models, `IMGRECTIFIER_HOME` moves the cache and
 `IMGRECTIFIER_MODELS_URL` downloads from a mirror.
 
-To ship a new model set, copy it in and rewrite the manifest, then commit and tag the release with the `ref` written in the
+To ship a new model set, copy it in and rewrite the manifest, then commit, tag and attach the files to the release named in the
 manifest (by default `v<package version>`):
 
 ```bash
-python scripts/update_models.py --source path/to/new/models --version 0.0.2
+python scripts/update_models.py --source path/to/new/models --version 0.2.0
+gh release create v0.2.0 src/imgrectifier/models/*.onnx
 ```
 
 ## Tests

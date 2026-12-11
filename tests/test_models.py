@@ -6,8 +6,18 @@ import pytest
 from imgrectifier import models
 
 
-def test_bundled_models_match_manifest():
-    assert models.problems(models.PACKAGE_MODELS) == []
+@pytest.fixture(scope="module")
+def model_folder():
+    return models.resolve(quiet=True)
+
+
+def test_models_match_manifest(model_folder):
+    assert models.problems(model_folder) == []
+
+
+def test_download_url_points_at_the_release():
+    manifest = models.load_manifest()
+    assert models.models_url(manifest) == f"https://github.com/{manifest['repository']}/releases/download/{manifest['release']}"
 
 
 def test_manifest_lists_every_model_the_pipeline_uses():
@@ -18,16 +28,16 @@ def test_manifest_lists_every_model_the_pipeline_uses():
     assert used == set(models.load_manifest()["files"])
 
 
-def test_download_verifies_and_caches(tmp_path, monkeypatch):
-    monkeypatch.setenv("IMGRECTIFIER_MODELS_URL", models.PACKAGE_MODELS.as_uri())
+def test_download_verifies_and_caches(tmp_path, monkeypatch, model_folder):
+    monkeypatch.setenv("IMGRECTIFIER_MODELS_URL", model_folder.as_uri())
     folder = models.download(tmp_path / "cache", quiet=True)
     assert models.problems(folder) == []
     assert models.download(folder, quiet=True) == folder
 
 
-def test_download_rejects_a_corrupted_file(tmp_path, monkeypatch):
+def test_download_rejects_a_corrupted_file(tmp_path, monkeypatch, model_folder):
     mirror = tmp_path / "mirror"
-    shutil.copytree(models.PACKAGE_MODELS, mirror)
+    shutil.copytree(model_folder, mirror)
     name = next(iter(models.load_manifest()["files"]))
     data = bytearray((mirror / name).read_bytes())
     data[len(data) // 2] ^= 0xFF

@@ -29,7 +29,7 @@ def models_url(manifest):
     configured = os.environ.get("IMGRECTIFIER_MODELS_URL")
     if configured:
         return configured.rstrip("/")
-    return f"https://raw.githubusercontent.com/{manifest['repository']}/{manifest['ref']}/{manifest['path']}"
+    return f"https://github.com/{manifest['repository']}/releases/download/{manifest['release']}"
 
 
 def file_sha256(path):
